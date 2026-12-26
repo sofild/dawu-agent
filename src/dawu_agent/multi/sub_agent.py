@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 from dawu_agent.llm.base import ILLMClient, Message, ToolCall
 from dawu_agent.llm.factory import LLMClientFactory
@@ -151,7 +150,11 @@ class SubAgent:
                 tools = self._tool_registry.get_for_llm()
                 response = await self._llm_client.chat(
                     messages=messages,
-                    tools=[t.to_llm_definition() for t in self._tool_registry.list_all()] if tools else None,
+                    tools=(
+                        [t.to_llm_definition() for t in self._tool_registry.list_all()]
+                        if tools
+                        else None
+                    ),
                 )
 
                 accumulated_response.append(response.content)

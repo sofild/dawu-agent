@@ -52,12 +52,10 @@ class ExponentialBackoffRetry(IRetryPolicy):
         ):
             return True
 
-        # Client errors (4xx except 429) should not retry
-        if "400" in error_str or "401" in error_str or "403" in error_str or "404" in error_str:
-            return False
-
-        # Default: retry on unknown errors (conservative)
-        return True
+        # Client errors (4xx except 429) must not retry; anything else is
+        # retried (conservative default).
+        client_error_codes = ("400", "401", "403", "404")
+        return not any(code in error_str for code in client_error_codes)
 
     def backoff_delay(self, attempt: int) -> float:
         """Calculate exponential backoff delay with optional jitter."""

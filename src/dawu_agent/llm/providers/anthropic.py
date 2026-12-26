@@ -222,9 +222,10 @@ class AnthropicClient(ILLMClient):
                 if event.type == "content_block_delta":
                     if event.delta.type == "text_delta":
                         yield StreamChunk(content=event.delta.text)
-                    elif event.delta.type == "input_json_delta":
-                        if current_tool_call is not None:
-                            current_tool_call["input_json"] = current_tool_call.get("input_json", "") + event.delta.partial_json
+                    elif event.delta.type == "input_json_delta" and current_tool_call is not None:
+                        current_tool_call["input_json"] = (
+                            current_tool_call.get("input_json", "") + event.delta.partial_json
+                        )
 
                 elif event.type == "content_block_start":
                     if event.content_block.type == "tool_use":
@@ -265,9 +266,6 @@ class AnthropicClient(ILLMClient):
             "claude-3-5-sonnet": (200000, 4096),
             "claude-3-haiku": (200000, 4096),
         }
-
-        model_prefix = self.model.split("-")[0:3]
-        model_key = "-".join(model_prefix)
 
         max_context = 200000
         max_output = 4096

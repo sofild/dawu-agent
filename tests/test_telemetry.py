@@ -1,6 +1,5 @@
 """Tests for observability components."""
 
-import pytest
 from dawu_agent.config.loader import Settings
 from dawu_agent.observability.telemetry import TelemetryManager
 

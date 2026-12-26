@@ -1,20 +1,45 @@
-"""Permission model with 5 modes and 7-level rule hierarchy."""
+"""Permission model with modes and a 7-level rule hierarchy.
+
+Rule levels (lower = higher priority):
+    0. Hardcoded deny   — immutable, not overridable by any mode or user rule
+    1. Settings deny    — user rules from config (``rules.settings``)
+    2. Settings ask
+    3. Settings allow
+    4. Hook deny        — reserved
+    5. Auto-approve     — mode-based (accept_edits / accept_all)
+    6. Default fallback — read allowed, write/execute ask
+
+The first matching rule wins.  User rules with the same action are added at the
+level that matches their action (see :meth:`PermissionManager.add_rule`), so a
+user ``allow`` can never shadow a user ``deny``.
+"""
 
 from __future__ import annotations
 
+import fnmatch
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 
 class PermissionMode(Enum):
-    """5 permission modes."""
+    """Permission modes.
+
+    - ``default``            : read-only tools allowed, write/execute tools ask.
+    - ``accept_edits``       : file write tools allowed, everything else as default.
+    - ``plan``               : only read-only tools allowed, everything else denied.
+    - ``ask``                : every tool call requires user confirmation.
+    - ``accept_all``         : everything allowed after user rules are evaluated.
+    - ``bypass_permissions`` : everything allowed except hardcoded denies.
+    """
 
     DEFAULT = "default"
     ACCEPT_EDITS = "accept_edits"
     BYPASS_PERMISSIONS = "bypass_permissions"
     PLAN = "plan"
     ACCEPT_ALL = "accept_all"
+    ASK = "ask"
 
 
 class Action(Enum):
@@ -25,27 +50,110 @@ class Action(Enum):
     ASK = "ask"
 
 
+READ_ONLY_TOOLS: frozenset[str] = frozenset({"file_read", "file_list", "data_query"})
+WRITE_TOOLS: frozenset[str] = frozenset({"file_write", "file_edit"})
+EXECUTE_TOOLS: frozenset[str] = frozenset({"bash", "python_execute"})
+
+# Level assigned to a user rule for each action.  Deny always outranks ask,
+# which outranks allow, regardless of the order rules are loaded in.
+_ACTION_LEVELS: dict[Action, int] = {
+    Action.DENY: 1,
+    Action.ASK: 2,
+    Action.ALLOW: 3,
+}
+
+_SHELL_SEPARATORS = re.compile(r"\|\||&&|[;|\n]")
+
+
+def _normalize_path(path: str) -> str:
+    """Normalize separators and a leading ``./`` so globs match on any OS."""
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _path_matches(path: str, glob: str) -> bool:
+    """Match a path against a glob, also trying trailing directory suffixes.
+
+    ``config/*`` should deny ``/srv/app/config/x.yaml`` as well as the relative
+    ``config/x.yaml``; a deny that only fires on relative paths is no deny.
+    """
+    normalized = _normalize_path(path)
+    glob_normalized = glob.replace("\\", "/")
+    if fnmatch.fnmatch(normalized, glob_normalized):
+        return True
+    parts = normalized.split("/")
+    return any(
+        fnmatch.fnmatch("/".join(parts[i:]), glob_normalized)
+        for i in range(1, len(parts))
+    )
+
+
 @dataclass
 class PermissionRule:
-    """Single permission rule."""
+    """Single permission rule.
+
+    Semantics by ``scope``:
+
+    - ``tool``    : ``pattern`` is a tool-name glob.  If ``target`` is set it is
+                    an optional path glob the call's ``path`` must also match.
+    - ``path``    : ``target`` (or ``pattern`` when ``target`` is None) is the
+                    path glob; when ``target`` is set, ``pattern`` must also
+                    match the tool name.
+    - ``process`` : ``pattern`` is matched as a glob/prefix against each shell
+                    segment of the call's ``command`` (``sudo*``, ``rm -rf /``).
+    - ``network`` : ``pattern`` is matched against the call's ``url``.
+    """
 
     pattern: str
     action: Action
     level: int  # 0-6, lower = higher priority
     scope: str  # tool | path | network | process
-    target: str | None = None  # e.g., file glob pattern
+    target: str | None = None  # e.g. file glob pattern
 
     def matches(self, tool_name: str, params: dict[str, Any]) -> bool:
         """Check if this rule matches the tool call."""
-        import fnmatch
-
         if self.scope == "tool":
-            return fnmatch.fnmatch(tool_name, self.pattern)
-        elif self.scope == "path" and "path" in params:
-            return fnmatch.fnmatch(params["path"], self.pattern)
-        elif self.scope == "network" and "url" in params:
-            return fnmatch.fnmatch(params["url"], self.pattern)
+            if not fnmatch.fnmatch(tool_name, self.pattern):
+                return False
+            if self.target is None:
+                return True
+            path = params.get("path")
+            return path is not None and _path_matches(str(path), self.target)
+
+        if self.scope == "path":
+            path = params.get("path")
+            if path is None:
+                return False
+            if self.target is not None:
+                if not fnmatch.fnmatch(tool_name, self.pattern):
+                    return False
+                path_glob = self.target
+            else:
+                path_glob = self.pattern
+            return _path_matches(str(path), path_glob)
+
+        if self.scope == "process":
+            command = params.get("command")
+            if command is None:
+                return False
+            segments = _SHELL_SEPARATORS.split(str(command))
+            return any(self._segment_matches(seg.strip()) for seg in segments)
+
+        if self.scope == "network":
+            url = params.get("url")
+            return url is not None and fnmatch.fnmatch(str(url), self.pattern)
+
         return False
+
+    def _segment_matches(self, segment: str) -> bool:
+        if not segment:
+            return False
+        if fnmatch.fnmatch(segment, self.pattern):
+            return True
+        prefix = self.pattern.rstrip("*")
+        return bool(prefix) and segment.startswith(prefix)
 
     @property
     def priority(self) -> int:
@@ -63,19 +171,10 @@ class PermissionDecision:
 
 
 class PermissionManager:
-    """Manages 7-level permission rule hierarchy.
+    """Manages the 7-level permission rule hierarchy (see module docstring)."""
 
-    Priority (highest to lowest):
-    0. Hardcoded Deny
-    1. Settings Deny
-    2. Settings Ask
-    3. Hook Allow
-    4. Hook Deny
-    5. YOLO Auto-approve
-    6. Default Fallback
-    """
-
-    # Hardcoded denies - immutable
+    # Hardcoded denies - immutable.  Level 0 rules are checked before any
+    # mode handling, so even bypass_permissions cannot override them.
     HARDCODED_DENIES = [
         PermissionRule("rm -rf /", Action.DENY, 0, "process"),
         PermissionRule("sudo*", Action.DENY, 0, "process"),
@@ -90,18 +189,26 @@ class PermissionManager:
 
     def __init__(self, default_mode: PermissionMode = PermissionMode.DEFAULT) -> None:
         self.default_mode = default_mode
-        self._rules: list[PermissionRule] = []
-        self._yolo_enabled = False
+        self._rules: list[PermissionRule] = list(self.HARDCODED_DENIES)
 
-        # Load hardcoded denies
-        self._rules.extend(self.HARDCODED_DENIES)
+    def add_rule(
+        self,
+        pattern: str,
+        action: Action,
+        level: int | None = None,
+        scope: str = "tool",
+        target: str | None = None,
+    ) -> None:
+        """Add a user-defined rule.
 
-    def add_rule(self, pattern: str, action: Action, level: int, scope: str, target: str | None = None) -> None:
-        """Add a user-defined rule (level 1-3 only)."""
-        if level <= 0 or level >= 6:
+        ``level`` is derived from ``action`` (deny=1, ask=2, allow=3) unless an
+        explicit level in 1-3 is given, which keeps deny > ask > allow ordering.
+        """
+        if level is None:
+            level = _ACTION_LEVELS[action]
+        if level <= 0 or level >= 4:
             raise ValueError("User rules must be level 1-3")
         self._rules.append(PermissionRule(pattern, action, level, scope, target))
-        # Sort by priority
         self._rules.sort(key=lambda r: r.priority)
 
     def remove_rule(self, pattern: str) -> None:
@@ -117,71 +224,41 @@ class PermissionManager:
         tool_input: dict[str, Any],
         session_context: dict[str, Any] | None = None,
     ) -> PermissionDecision:
-        """Check permission through 7-level hierarchy."""
-        decision_chain = []
+        """Check permission through the rule hierarchy, then mode fallback."""
+        decision_chain: list[dict[str, Any]] = []
 
-        # Special mode handling
-        if self.default_mode == PermissionMode.BYPASS_PERMISSIONS:
-            return PermissionDecision(
-                action=Action.ALLOW,
-                reason="bypass_permissions mode",
-            )
-
-        if self.default_mode == PermissionMode.PLAN:
-            # Plan mode: only allow read operations
-            if tool_name not in ("file_read", "file_list", "data_query"):
+        # Level 0: hardcoded denies are absolute.
+        for rule in self._rules:
+            if rule.level == 0 and rule.matches(tool_name, tool_input):
+                decision_chain.append(self._chain_entry(rule))
                 return PermissionDecision(
                     action=Action.DENY,
-                    reason="plan mode: write/execute operations denied",
+                    matched_rule=rule,
+                    reason=f"Hardcoded deny: {rule.pattern}",
+                    decision_chain=decision_chain,
                 )
 
-        # Traverse rules in priority order
+        if self.default_mode == PermissionMode.BYPASS_PERMISSIONS:
+            return PermissionDecision(action=Action.ALLOW, reason="bypass_permissions mode")
+
+        if self.default_mode == PermissionMode.PLAN and tool_name not in READ_ONLY_TOOLS:
+            return PermissionDecision(
+                action=Action.DENY,
+                reason="plan mode: write/execute operations denied",
+            )
+
+        # Levels 1-3: user rules, highest priority first.  The first match wins.
         for rule in self._rules:
-            if rule.matches(tool_name, tool_input):
-                decision_chain.append({
-                    "level": rule.level,
-                    "pattern": rule.pattern,
-                    "action": rule.action.value,
-                    "scope": rule.scope,
-                })
+            if rule.level == 0 or not rule.matches(tool_name, tool_input):
+                continue
+            decision_chain.append(self._chain_entry(rule))
+            return PermissionDecision(
+                action=rule.action,
+                matched_rule=rule,
+                reason=f"Rule (level {rule.level}): {rule.pattern}",
+                decision_chain=decision_chain,
+            )
 
-                # Hardcoded deny (level 0) - absolute
-                if rule.level == 0 and rule.action == Action.DENY:
-                    return PermissionDecision(
-                        action=Action.DENY,
-                        matched_rule=rule,
-                        reason=f"Hardcoded deny: {rule.pattern}",
-                        decision_chain=decision_chain,
-                    )
-
-                # Settings deny (level 1)
-                if rule.level == 1 and rule.action == Action.DENY:
-                    return PermissionDecision(
-                        action=Action.DENY,
-                        matched_rule=rule,
-                        reason=f"Settings deny: {rule.pattern}",
-                        decision_chain=decision_chain,
-                    )
-
-                # Settings ask (level 2)
-                if rule.level == 2 and rule.action == Action.ASK:
-                    return PermissionDecision(
-                        action=Action.ASK,
-                        matched_rule=rule,
-                        reason=f"Settings ask: {rule.pattern}",
-                        decision_chain=decision_chain,
-                    )
-
-                # Settings allow (level 3)
-                if rule.level == 3 and rule.action == Action.ALLOW:
-                    return PermissionDecision(
-                        action=Action.ALLOW,
-                        matched_rule=rule,
-                        reason=f"Settings allow: {rule.pattern}",
-                        decision_chain=decision_chain,
-                    )
-
-        # No rule matched - use default
         if self.default_mode == PermissionMode.ACCEPT_ALL:
             return PermissionDecision(
                 action=Action.ALLOW,
@@ -189,16 +266,22 @@ class PermissionManager:
                 decision_chain=decision_chain,
             )
 
-        if self.default_mode == PermissionMode.ACCEPT_EDITS:
-            if tool_name in ("file_write", "file_edit"):
-                return PermissionDecision(
-                    action=Action.ALLOW,
-                    reason="accept_edits mode",
-                    decision_chain=decision_chain,
-                )
+        if self.default_mode == PermissionMode.ASK:
+            return PermissionDecision(
+                action=Action.ASK,
+                reason="ask mode: all tool calls require confirmation",
+                decision_chain=decision_chain,
+            )
 
-        # Default: ask for write/execute, allow for read
-        if tool_name in ("file_write", "file_edit", "bash", "python_execute"):
+        if self.default_mode == PermissionMode.ACCEPT_EDITS and tool_name in WRITE_TOOLS:
+            return PermissionDecision(
+                action=Action.ALLOW,
+                reason="accept_edits mode",
+                decision_chain=decision_chain,
+            )
+
+        # Level 6: default fallback — ask for write/execute, allow reads.
+        if tool_name in WRITE_TOOLS or tool_name in EXECUTE_TOOLS:
             return PermissionDecision(
                 action=Action.ASK,
                 reason="default mode: write/execute requires confirmation",
@@ -214,3 +297,12 @@ class PermissionManager:
     def get_effective_rules(self) -> list[PermissionRule]:
         """Return all effective rules."""
         return list(self._rules)
+
+    @staticmethod
+    def _chain_entry(rule: PermissionRule) -> dict[str, Any]:
+        return {
+            "level": rule.level,
+            "pattern": rule.pattern,
+            "action": rule.action.value,
+            "scope": rule.scope,
+        }

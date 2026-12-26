@@ -10,9 +10,10 @@ import json
 import os
 import re
 import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
@@ -22,16 +23,7 @@ from dawu_agent.config.loader import Settings
 from dawu_agent.core.agent import Agent
 from dawu_agent.core.events import (
     AgentEvent,
-    AssistantTextEvent,
-    CompactionEvent,
-    ErrorEvent,
-    FinalResponseEvent,
-    StateChangeEvent,
     ToolResultEvent,
-    ToolUseEvent,
-    TurnEndEvent,
-    TurnStartEvent,
-    UserMessageEvent,
 )
 from dawu_agent.observability.telemetry import TelemetryManager
 
@@ -109,7 +101,8 @@ class SessionManager:
 # Event serialization helpers
 # ---------------------------------------------------------------------------
 _FILE_PATH_RE = re.compile(
-    r"(?:saved to|saved as|written to|report saved to|chart saved to|file written successfully)\s*[:：]\s*(.+?)(?:\n|$)",
+    r"(?:saved to|saved as|written to|report saved to|chart saved to"
+    r"|file written successfully)\s*[:：]\s*(.+?)(?:\n|$)",
     re.IGNORECASE,
 )
 
@@ -306,7 +299,7 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/metrics")
     async def metrics() -> str:
-        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+        from prometheus_client import generate_latest
 
         return generate_latest()
 
@@ -345,7 +338,12 @@ def create_app(settings: Settings) -> FastAPI:
                             key = str(full)
                             if key not in seen_files:
                                 seen_files.add(key)
-                                yield f"data: {json.dumps({'type': 'file_ready', 'path': path, 'name': Path(path).name}, ensure_ascii=False)}\n\n"
+                                payload = {
+                                    "type": "file_ready",
+                                    "path": path,
+                                    "name": Path(path).name,
+                                }
+                                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
                 # Opportunistic directory scan between events.
                 new_files = await loop.run_in_executor(
@@ -363,7 +361,8 @@ def create_app(settings: Settings) -> FastAPI:
 
         except Exception as e:
             telemetry.logger.error("server.stream_error", error=str(e))
-            yield f"data: {json.dumps({'type': 'error', 'error_type': 'stream_error', 'detail': str(e)}, ensure_ascii=False)}\n\n"
+            payload = {"type": "error", "error_type": "stream_error", "detail": str(e)}
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     @app.get("/api/chat/stream")
     async def chat_stream(

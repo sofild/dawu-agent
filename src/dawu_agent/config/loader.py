@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,8 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from dawu_agent.security.permissions import PermissionMode
 
 
 class ModelProfile(BaseSettings):
@@ -133,10 +136,12 @@ class LLMConfig(BaseSettings):
         raise ValueError(f"Unknown model profile: {name}")
 
     def get_fallback(self) -> ModelProfile | None:
-        """Get fallback model profile."""
+        """Get fallback model profile, or None when no usable fallback exists."""
         if self.fallback:
-            return self.fallback
-        if self.fallback_provider and self.fallback_model:
+            # A profile with no API key (e.g. YAML placeholder with the env
+            # var unset) is not a usable fallback — treat it as absent.
+            return self.fallback if self.fallback.api_key else None
+        if self.fallback_provider and self.fallback_model and os.getenv("OPENAI_API_KEY"):
             return ModelProfile(
                 api_key=os.getenv("OPENAI_API_KEY", ""),
                 base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
@@ -170,6 +175,12 @@ class AgentConfig(BaseSettings):
     # and can race with the main event loop. Default OFF.
     dspy_observe: bool = False
 
+    # Session budget for the four-level degradation chain (see
+    # dawu_agent.core.budget.BudgetConfig).  All zero = unlimited, so by
+    # default only the turn limit above is enforced.  Example:
+    #   budget: {max_tokens: 500000, max_cost_usd: 5.0}
+    budget: dict[str, Any] | None = None
+
     # Scenario-based model routing
     scenario_models: dict[str, str] = Field(default_factory=lambda: {
         "default": "default",
@@ -178,6 +189,27 @@ class AgentConfig(BaseSettings):
         "vision": "vision",
         "local": "local",
     })
+
+
+class PermissionsSettings(BaseSettings):
+    """Permission configuration (default mode + user rules).
+
+    ``default_mode`` must be one of :class:`PermissionMode`; an unknown value
+    fails fast instead of being silently ignored.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="PERMISSIONS_", extra="ignore")
+
+    default_mode: str = PermissionMode.DEFAULT.value
+    rules: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("default_mode")
+    @classmethod
+    def validate_default_mode(cls, v: str) -> str:
+        allowed = {mode.value for mode in PermissionMode}
+        if v not in allowed:
+            raise ValueError(f"default_mode must be one of {sorted(allowed)}, got {v!r}")
+        return v
 
 
 class SandboxConfig(BaseSettings):
@@ -251,9 +283,14 @@ class Settings(BaseSettings):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     multi_agent: MultiAgentConfig = Field(default_factory=MultiAgentConfig)
+    permissions: PermissionsSettings = Field(default_factory=PermissionsSettings)
 
     # Feature flags
     enable_multi_agent: bool = Field(default=True, alias="ENABLE_MULTI_AGENT")
+
+    # DSPy integration: when False the agent skips the DSPy reasoner entirely
+    # (useful for eval runs and installs without dspy).
+    use_dspy: bool = True
     enable_vector_memory: bool = Field(default=True, alias="ENABLE_VECTOR_MEMORY")
     enable_sandbox: bool = Field(default=True, alias="ENABLE_SANDBOX")
     enable_audit_log: bool = Field(default=True, alias="ENABLE_AUDIT_LOG")
@@ -308,28 +345,32 @@ class ConfigLoader:
 
     def _load_yaml(self, path: Path) -> dict[str, Any]:
         """Load and parse YAML file with environment variable interpolation."""
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
         return self._interpolate_env_vars(data)
 
+    _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
+
     def _interpolate_env_vars(self, obj: Any) -> Any:
-        """Recursively interpolate ${VAR} and ${VAR:-default} patterns."""
-        import re
+        """Recursively interpolate ${VAR} and ${VAR:-default} patterns.
+
+        An unset variable without a default becomes an empty string (not the
+        literal ``${VAR}``), so presence checks like ``if profile.api_key``
+        behave correctly.
+        """
+
+        def replacer(match: re.Match[str]) -> str:
+            var_expr = match.group(1)
+            if ":-" in var_expr:
+                var_name, default = var_expr.split(":-", 1)
+                return os.getenv(var_name, default)
+            return os.getenv(var_expr, "")
 
         if isinstance(obj, str):
-            pattern = re.compile(r'\$\{([^}]+)\}')
-
-            def replacer(match):
-                var_expr = match.group(1)
-                if ':-' in var_expr:
-                    var_name, default = var_expr.split(':-', 1)
-                    return os.getenv(var_name, default)
-                return os.getenv(var_expr, match.group(0))
-
-            return pattern.sub(replacer, obj)
-        elif isinstance(obj, dict):
+            return self._ENV_VAR_PATTERN.sub(replacer, obj)
+        if isinstance(obj, dict):
             return {k: self._interpolate_env_vars(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
+        if isinstance(obj, list):
             return [self._interpolate_env_vars(item) for item in obj]
         return obj
 

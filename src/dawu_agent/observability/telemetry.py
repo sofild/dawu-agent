@@ -31,8 +31,11 @@ class TelemetryManager:
         if self._initialized:
             return
 
+        service_name = getattr(
+            self.settings.logging, "opentelemetry_service_name", "dawu-agent"
+        )
         resource = Resource.create({
-            SERVICE_NAME: getattr(self.settings.logging, 'opentelemetry_service_name', 'dawu-agent'),
+            SERVICE_NAME: service_name,
             SERVICE_VERSION: "0.1.0",
         })
 

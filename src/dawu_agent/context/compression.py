@@ -1,11 +1,24 @@
-"""Five-level compression pipeline for context management (v4: Mask-first).
+"""Four-level compression pipeline for context management.
 
-Pipeline order: Mask → Snip → Microcompact → Collapse → Autocompact
+Pipeline order (cheapest first, each level only runs if the previous one did
+not free enough tokens):
+
+    1. Mask        — head+tail masking of oversized tool results (~0ms, reversible)
+    2. Snip        — drop oldest non-system messages, inject a short digest
+    3. Collapse    — fold a long run of plain user/assistant text into one digest
+    4. Autocompact — LLM-written semantic summary of the older history
+
+Every strategy is async so the pipeline never blocks the agent's event loop
+with a synchronous LLM call.  Injected digests use the ``user`` role: a
+``system`` message in the middle of a conversation breaks the tool-call /
+tool-result pairing rules of strict OpenAI-compatible gateways.
+
 Threshold: 60-70% (default 65%), not 85% — see references/05-phase-context.md.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,7 +48,7 @@ class CompressionResult:
 
 
 class CompactionLedger:
-    """Append-only ledger recording each compression operation (v4).
+    """Append-only ledger recording each compression operation.
 
     Each entry contains: timestamp, level_used, tokens_freed, reason,
     strategy_name.  Used for debugging compression behavior and auditing
@@ -45,13 +58,7 @@ class CompactionLedger:
     def __init__(self) -> None:
         self._entries: list[dict[str, Any]] = []
 
-    def record(
-        self,
-        level: int,
-        tokens_freed: int,
-        reason: str,
-        strategy_name: str,
-    ) -> None:
+    def record(self, level: int, tokens_freed: int, reason: str, strategy_name: str) -> None:
         self._entries.append({
             "timestamp": time.monotonic(),
             "level": level,
@@ -75,26 +82,38 @@ class CompactionLedger:
         }
 
 
+def _digest(text: str, heading: str) -> Message:
+    """Build a digest message injected in place of removed history."""
+    return Message(role="user", content=f"── {heading} ──\n{text}")
+
+
+# Sentinel inside masked tool results; its presence means "already masked".
+_MASK_SENTINEL = "\n... [中间 {omitted} 字符已遮蔽 (Mask)] ...\n"
+_MASK_SENTINEL_MARK = "字符已遮蔽 (Mask)]"
+
+
 class CompressionStrategy:
     """Base class for compression strategies."""
 
-    def compress(self, request: CompressionRequest) -> CompressionResult | None:
+    level: int = 0
+
+    async def compress(self, request: CompressionRequest) -> CompressionResult | None:
         """Attempt to compress. Return None if cannot handle."""
         raise NotImplementedError
 
 
 class MaskStrategy(CompressionStrategy):
-    """Level 1 (v4): Mask long tool results by keeping head+tail.
+    """Level 1: Mask long tool results by keeping head+tail.
 
     This is the FIRST and cheapest strategy — ~0ms, 0 API calls.
     Tool outputs are the primary source of context growth. Masking
     preserves head+tail (decision-relevant parts) and replaces the
-    middle with a placeholder.
-
-    Marked messages get a ``_masked`` attribute to prevent re-masking.
-    The operation is fully reversible (original content is preserved,
-    only a masked view is generated).
+    middle with a sentinel; a result that already carries the sentinel is
+    never masked again.  Only the view is changed — the original text is
+    still in the session log.
     """
+
+    level = 1
 
     def __init__(
         self,
@@ -108,15 +127,15 @@ class MaskStrategy(CompressionStrategy):
         self.head_tokens = head_tokens
         self.tail_tokens = tail_tokens
 
-    def compress(self, request: CompressionRequest) -> CompressionResult | None:
+    async def compress(self, request: CompressionRequest) -> CompressionResult | None:
         messages = list(request.messages)
         freed = 0
 
         for i, msg in enumerate(messages):
             if msg.role != "tool":
                 continue
-            # Skip already-masked messages
-            if getattr(msg, "_masked", False):
+            # Already-masked results carry the sentinel below; skip them.
+            if _MASK_SENTINEL_MARK in (msg.content or ""):
                 continue
 
             msg_tokens = self.token_counter([msg])
@@ -124,10 +143,12 @@ class MaskStrategy(CompressionStrategy):
                 continue
 
             content = msg.content or ""
-            # Calculate head/tail character lengths proportional to token ratio
-            ratio = self.head_tokens / max(msg_tokens, 1)
-            head_len = int(len(content) * ratio)
-            tail_len = int(len(content) * (self.tail_tokens / max(msg_tokens, 1)))
+            # Head/tail sizes in tokens, converted to characters, and capped
+            # as fractions of the content so at least ~40% is always masked
+            # even when a message is only slightly over the threshold.
+            ratio = len(content) / max(msg_tokens, 1)
+            head_len = min(int(self.head_tokens * ratio), int(len(content) * 0.4))
+            tail_len = min(int(self.tail_tokens * ratio), int(len(content) * 0.2))
 
             head = content[:head_len]
             tail = content[-tail_len:] if tail_len > 0 else ""
@@ -136,121 +157,7 @@ class MaskStrategy(CompressionStrategy):
             if omitted <= 0:
                 continue
 
-            new_content = (
-                head
-                + f"\n... [中间 {omitted} 字符已遮蔽 (Mask)] ...\n"
-                + tail
-            )
-
-            masked_msg = Message(
-                role=msg.role,
-                content=new_content,
-                name=msg.name,
-                tool_calls=msg.tool_calls,
-                tool_call_id=msg.tool_call_id,
-            )
-            # Mark as masked to prevent re-processing
-            object.__setattr__(masked_msg, "_masked", True)  # noqa: B010
-            messages[i] = masked_msg
-            freed += omitted // 4  # Rough token estimate
-
-        if freed == 0:
-            return None
-
-        return CompressionResult(
-            messages=messages,
-            tokens_freed=freed,
-            level_used=1,
-            recovery_hints=["tool_outputs_masked"],
-        )
-
-
-class SnipStrategy(CompressionStrategy):
-    """Level 2: Remove oldest messages with summary injection."""
-
-    def __init__(self, token_counter: Callable[[list[Message]], int]) -> None:
-        self.token_counter = token_counter
-
-    def compress(self, request: CompressionRequest) -> CompressionResult | None:
-        messages = request.messages
-        target_free = request.current_tokens - request.token_budget
-
-        if len(messages) < 10:
-            return None
-
-        # Accumulate from oldest to find what to snip
-        accumulated = 0
-        snip_count = 0
-        for msg in messages:
-            accumulated += self.token_counter([msg])
-            snip_count += 1
-            if accumulated >= target_free:
-                break
-
-        if snip_count < 5:
-            return None
-
-        oldest_block = messages[:snip_count]
-        remainder = messages[snip_count:]
-
-        # Generate summary of snipped content
-        summary_parts = []
-        for msg in oldest_block:
-            preview = msg.content[:80].replace("\n", " ")
-            summary_parts.append(f"[{msg.role}] {preview}...")
-
-        injection = Message(
-            role="system",
-            content=(
-                "── 上下文已剪断（Snip）──\n"
-                f"已跳过 {snip_count} 条历史消息，摘要如下：\n"
-                + "\n".join(summary_parts)
-            ),
-        )
-
-        result_messages = [injection, *remainder]
-        tokens_freed = accumulated
-
-        return CompressionResult(
-            messages=result_messages,
-            tokens_freed=tokens_freed,
-            level_used=1,
-            recovery_hints=["recent_files", "active_plan"],
-        )
-
-
-class MicrocompactStrategy(CompressionStrategy):
-    """Level 2: Truncate long tool results (head + tail)."""
-
-    def __init__(self, token_counter: Callable[[list[Message]], int]) -> None:
-        self.token_counter = token_counter
-        self.threshold = 4000  # tokens
-        self.head_tokens = 1500
-        self.tail_tokens = 500
-
-    def compress(self, request: CompressionRequest) -> CompressionResult:
-        messages = list(request.messages)  # Shallow copy
-        freed = 0
-
-        for i, msg in enumerate(messages):
-            if msg.role != "tool":
-                continue
-
-            msg_tokens = self.token_counter([msg])
-            if msg_tokens <= self.threshold:
-                continue
-
-            # Head + tail truncation
-            content = msg.content
-            head_len = int(len(content) * (self.head_tokens / max(msg_tokens, 1)))
-            tail_len = int(len(content) * (self.tail_tokens / max(msg_tokens, 1)))
-
-            head = content[:head_len]
-            tail = content[-tail_len:]
-            omitted = len(content) - head_len - tail_len
-
-            separator = f"\n... [中间 {omitted} 字符已截断] ...\n"
-            new_content = head + separator + tail
+            new_content = head + _MASK_SENTINEL.format(omitted=omitted) + tail
 
             messages[i] = Message(
                 role=msg.role,
@@ -267,27 +174,89 @@ class MicrocompactStrategy(CompressionStrategy):
         return CompressionResult(
             messages=messages,
             tokens_freed=freed,
-            level_used=2,
-            recovery_hints=["tool_outputs_truncated"],
+            level_used=self.level,
+            recovery_hints=["tool_outputs_masked"],
+        )
+
+
+class SnipStrategy(CompressionStrategy):
+    """Level 2: Remove the oldest non-system messages, injecting a digest.
+
+    System messages (the prompt) are never removed.  At least the four most
+    recent messages are kept so the current tool-call / result pair stays
+    intact for the model.
+    """
+
+    level = 2
+
+    _MIN_HISTORY = 10
+    _MIN_SNIP = 5
+    _KEEP_RECENT = 4
+
+    def __init__(self, token_counter: Callable[[list[Message]], int]) -> None:
+        self.token_counter = token_counter
+
+    async def compress(self, request: CompressionRequest) -> CompressionResult | None:
+        system_msgs = [m for m in request.messages if m.role == "system"]
+        others = [m for m in request.messages if m.role != "system"]
+        target_free = request.current_tokens - request.token_budget
+
+        if len(others) < self._MIN_HISTORY:
+            return None
+
+        # Accumulate from oldest to find what to snip
+        accumulated = 0
+        snip_count = 0
+        for msg in others:
+            if accumulated >= target_free:
+                break
+            accumulated += self.token_counter([msg])
+            snip_count += 1
+
+        snip_count = min(snip_count, len(others) - self._KEEP_RECENT)
+        if snip_count < self._MIN_SNIP:
+            return None
+
+        oldest_block = others[:snip_count]
+        remainder = others[snip_count:]
+
+        summary_parts = []
+        for msg in oldest_block:
+            preview = msg.content[:80].replace("\n", " ")
+            summary_parts.append(f"[{msg.role}] {preview}...")
+        digest = _digest(
+            f"已跳过 {snip_count} 条历史消息，摘要如下：\n" + "\n".join(summary_parts),
+            "上下文已剪断（Snip）",
+        )
+
+        return CompressionResult(
+            messages=[*system_msgs, digest, *remainder],
+            tokens_freed=accumulated,
+            level_used=self.level,
+            recovery_hints=["recent_files", "active_plan"],
         )
 
 
 class CollapseStrategy(CompressionStrategy):
-    """Level 3: Fold consecutive non-critical messages into summary."""
+    """Level 3: Fold a long run of non-critical messages into one digest.
+
+    Critical messages (system, assistant tool_calls, tool results) are kept
+    verbatim so the tool-call pairing rules still hold.
+    """
+
+    level = 3
 
     def __init__(self, token_counter: Callable[[list[Message]], int]) -> None:
         self.token_counter = token_counter
         self.collapse_window = 20
 
-    def compress(self, request: CompressionRequest) -> CompressionResult | None:
+    async def compress(self, request: CompressionRequest) -> CompressionResult | None:
         messages = request.messages
 
         if len(messages) < self.collapse_window:
             return None
 
         # Find collapsible span (non-critical messages)
-        # Critical: tool_calls, system messages
-        # Non-critical: plain assistant/user text
         collapsible_start = None
         collapsible_end = None
 
@@ -322,15 +291,9 @@ class CollapseStrategy(CompressionStrategy):
             preview = msg.content[:200].replace("\n", " ")
             summary_parts.append(f"[{msg.role}] {preview}... ({tokens} tokens)")
 
-        summary = "\n".join(summary_parts)
-
-        collapsed_msg = Message(
-            role="system",
-            content=(
-                f"── 折叠上下文（Collapse）──\n"
-                f"已折叠 {len(span)} 条消息，原共 {total_tokens} tokens：\n"
-                f"{summary}"
-            ),
+        collapsed_msg = _digest(
+            f"已折叠 {len(span)} 条消息，原共 {total_tokens} tokens：\n" + "\n".join(summary_parts),
+            "折叠上下文（Collapse）",
         )
 
         result_messages = (
@@ -344,13 +307,29 @@ class CollapseStrategy(CompressionStrategy):
         return CompressionResult(
             messages=result_messages,
             tokens_freed=max(0, freed),
-            level_used=3,
+            level_used=self.level,
             recovery_hints=["collapsed_conversation_history"],
         )
 
 
 class AutocompactStrategy(CompressionStrategy):
     """Level 4: LLM-based semantic summarization (DSPy-enhanced)."""
+
+    level = 4
+    _KEEP_RECENT = 10
+
+    _COMPACT_PROMPT = """请对以下对话历史进行结构化摘要，保留关键信息：
+1. 用户的核心目标（当前任务是什么）
+2. 已完成的步骤（按顺序列出）
+3. 关键决策点（触发了哪些工具，为什么要触发）
+4. 未解决的问题/待处理的任务
+5. 当前工作的文件清单
+6. 正在使用的工具上下文
+
+格式：简洁，使用要点列表。不要包含无关的闲聊内容。
+
+历史消息：
+"""
 
     def __init__(
         self,
@@ -367,7 +346,30 @@ class AutocompactStrategy(CompressionStrategy):
         except Exception:
             self._compression_module = None
 
-    def compress(self, request: CompressionRequest) -> CompressionResult | None:
+    async def _summarize(self, history_text: str, current_task: str) -> str:
+        """Produce a summary; DSPy module first, plain chat as fallback."""
+        if self._compression_module is not None:
+            try:
+                # DSPy modules are synchronous and may block for seconds — run
+                # them off the event loop instead of freezing the agent.
+                result = await asyncio.to_thread(
+                    lambda: self._compression_module(
+                        conversation_history=history_text,
+                        current_task=current_task,
+                    )
+                )
+                summary = getattr(result, "summary", "")
+                if summary:
+                    return str(summary)
+            except Exception:
+                pass
+
+        response = await self.llm_client.chat(
+            messages=[Message(role="user", content=self._COMPACT_PROMPT + history_text)]
+        )
+        return response.content
+
+    async def compress(self, request: CompressionRequest) -> CompressionResult | None:
         messages = request.messages
         target_free = request.current_tokens - request.token_budget
 
@@ -380,9 +382,9 @@ class AutocompactStrategy(CompressionStrategy):
                 compression_start = i
                 break
 
-        # Keep last 10 messages uncompressed
-        if len(messages) - compression_start < 10:
-            compression_start = max(0, len(messages) - 10)
+        # Keep the most recent messages uncompressed
+        if len(messages) - compression_start < self._KEEP_RECENT:
+            compression_start = max(0, len(messages) - self._KEEP_RECENT)
 
         if compression_start == 0:
             return None
@@ -390,59 +392,22 @@ class AutocompactStrategy(CompressionStrategy):
         historical = messages[:compression_start]
         recent = messages[compression_start:]
 
-        # Build compact prompt
-        compact_prompt = """请对以下对话历史进行结构化摘要，保留关键信息：
-1. 用户的核心目标（当前任务是什么）
-2. 已完成的步骤（按顺序列出）
-3. 关键决策点（触发了哪些工具，为什么要触发）
-4. 未解决的问题/待处理的任务
-5. 当前工作的文件清单
-6. 正在使用的工具上下文
-
-格式：简洁，使用要点列表。不要包含无关的闲聊内容。
-
-历史消息：
-"""
-
-        history_text = "\n".join(
-            f"[{m.role}] {m.content[:500]}" for m in historical
-        )
-
-        summary = ""
-        # Try DSPy CompressionModule first
-        if self._compression_module is not None:
-            try:
-                result = self._compression_module(
-                    conversation_history=history_text,
-                    current_task=request.reason or "ongoing analysis",
-                )
-                summary = result.summary
-            except Exception:
-                summary = ""
-
-        # Fallback to raw LLM call if DSPy failed or not available
+        history_text = "\n".join(f"[{m.role}] {m.content[:500]}" for m in historical)
+        try:
+            summary = await self._summarize(history_text, request.reason or "ongoing analysis")
+        except Exception:
+            return None
         if not summary:
-            try:
-                summary_response = self.llm_client.chat_sync(
-                    messages=[
-                        Message(role="user", content=compact_prompt + history_text),
-                    ]
-                )
-                summary = summary_response.content
-            except Exception:
-                return None
+            return None
 
-        recovery_message = Message(
-            role="system",
-            content=(
-                "── 上下文压缩点（Autocompact）──\n"
-                "以下历史已被压缩为摘要，但关键状态已保留：\n\n"
-                f"{summary}\n\n"
-                "── 恢复指令 ──\n"
-                "1. 继续执行未完成的任务\n"
-                "2. 必要时重新读取当前工作文件\n"
-                "3. 正在使用的工具上下文已在前置消息中恢复"
-            ),
+        recovery_message = _digest(
+            "以下历史已被压缩为摘要，但关键状态已保留：\n\n"
+            f"{summary}\n\n"
+            "── 恢复指令 ──\n"
+            "1. 继续执行未完成的任务\n"
+            "2. 必要时重新读取当前工作文件\n"
+            "3. 正在使用的工具上下文已在前置消息中恢复",
+            "上下文压缩点（Autocompact）",
         )
 
         result_messages = [recovery_message, *recent]
@@ -453,7 +418,7 @@ class AutocompactStrategy(CompressionStrategy):
         return CompressionResult(
             messages=result_messages,
             tokens_freed=max(0, freed),
-            level_used=4,
+            level_used=self.level,
             recovery_hints=[
                 "recent_files",
                 "active_plan",
@@ -464,11 +429,10 @@ class AutocompactStrategy(CompressionStrategy):
 
 
 class CompressionPipeline:
-    """Orchestrates five-level compression: Mask → Snip → Microcompact → Collapse → Autocompact.
+    """Orchestrates the four-level compression: Mask → Snip → Collapse → Autocompact.
 
-    v4 changes:
-    - Mask is now Level 1 (first, cheapest, reversible)
-    - budget_ratio default lowered from 0.85 to 0.65
+    - Mask is Level 1 (first, cheapest, reversible)
+    - budget_ratio default is 0.65
     - CompactionLedger records every compression for auditing
     """
 
@@ -484,7 +448,6 @@ class CompressionPipeline:
         self.strategies: list[tuple[str, CompressionStrategy]] = [
             ("Mask", MaskStrategy(token_counter)),
             ("Snip", SnipStrategy(token_counter)),
-            ("Microcompact", MicrocompactStrategy(token_counter)),
             ("Collapse", CollapseStrategy(token_counter)),
             ("Autocompact", AutocompactStrategy(llm_client, token_counter)),
         ]
@@ -498,7 +461,7 @@ class CompressionPipeline:
         current = self.token_counter(messages)
         return current > max_tokens * self.budget_ratio
 
-    def compact(
+    async def compact(
         self,
         messages: list[Message],
         max_tokens: int,
@@ -522,28 +485,29 @@ class CompressionPipeline:
             reason=reason,
         )
 
-        # Try each strategy in order (v4: tuple of name, strategy)
+        # Try each strategy in order
         for strategy_name, strategy in self.strategies:
-            result = strategy.compress(request)
-            if result is not None:
-                # Record in compaction ledger (v4)
-                self._ledger.record(
-                    level=result.level_used,
-                    tokens_freed=result.tokens_freed,
-                    reason=reason,
-                    strategy_name=strategy_name,
-                )
-                # Check if budget is now met
-                new_tokens = self.token_counter(result.messages)
-                if new_tokens <= budget:
-                    return result
-                # Otherwise continue with next strategy
-                request = CompressionRequest(
-                    messages=result.messages,
-                    token_budget=budget,
-                    current_tokens=new_tokens,
-                    reason=reason,
-                )
+            result = await strategy.compress(request)
+            if result is None:
+                continue
+            # Record in compaction ledger
+            self._ledger.record(
+                level=result.level_used,
+                tokens_freed=result.tokens_freed,
+                reason=reason,
+                strategy_name=strategy_name,
+            )
+            # Check if budget is now met
+            new_tokens = self.token_counter(result.messages)
+            if new_tokens <= budget:
+                return result
+            # Otherwise continue with next strategy
+            request = CompressionRequest(
+                messages=result.messages,
+                token_budget=budget,
+                current_tokens=new_tokens,
+                reason=reason,
+            )
 
         # All strategies exhausted - emergency snip
         return self._emergency_snip(request)

@@ -48,11 +48,12 @@ llm:
       name: "${LOCAL__MODEL_NAME}"
       api_type: "${LOCAL__MODEL_API_TYPE}"
 
-  # Legacy fields (backward compatibility)
-  provider: "${MODEL_API_TYPE}"
-  model: "${MODEL_NAME}"
-  fallback_provider: "${FALLBACK_MODEL_API_TYPE}"
-  fallback_model: "${FALLBACK_MODEL_NAME}"
+  # Legacy fields (backward compatibility). Defaults apply when the env vars
+  # are unset so the config is valid even before a .env exists.
+  provider: "${MODEL_API_TYPE:-anthropic}"
+  model: "${MODEL_NAME:-claude-3-5-sonnet-20241022}"
+  fallback_provider: "${FALLBACK_MODEL_API_TYPE:-openai}"
+  fallback_model: "${FALLBACK_MODEL_NAME:-}"
 
   # Generation parameters
   temperature: 0.7
@@ -79,6 +80,14 @@ agent:
   # Conversation limits
   max_turns: 50
   max_tokens_per_session: 100000
+
+  # Session budget driving the degradation chain
+  # (MODEL_DOWNGRADE -> SKIP_NON_CRITICAL -> REDUCE_CONTEXT -> ABORT).
+  # Unset fields are unlimited; uncomment to enforce spend caps.
+  # budget:
+  #   max_tokens: 600000
+  #   max_cost_usd: 5.0
+  #   max_wall_time_seconds: 1800
 
   # System prompt
   system_prompt_path: "config/agents/data_analyst.md"
@@ -143,33 +152,25 @@ tools:
 # Permissions & Security
 # ---------------------------------------------------------------------------
 permissions:
-  # Default permission mode: allow | deny | ask
-  default_mode: ask
+  # Default permission mode (validated at load time, unknown values fail fast):
+  #   default | accept_edits | plan | ask | accept_all | bypass_permissions
+  # - default: reads allowed, write/execute ask the user
+  # - ask:     every tool call asks the user (needs an interactive responder)
+  # Hardcoded denies (config/*, .env*, *.pem, *.key, sudo*, rm -rf / ...) apply in every mode.
+  default_mode: default
 
-  # Rule layers (cumulative, deny overrides allow)
+  # User rules: first match wins; deny (level 1) > ask (level 2) > allow (level 3).
+  # Optional `scope`: tool (default) | path | process | network.
+  # For tool rules, `target` is an optional path glob the call must also match.
   rules:
-    # Layer 1: Hardcoded denies (cannot be overridden)
-    hardcoded:
-      - pattern: "rm -rf /"
-        action: deny
-      - pattern: "sudo"
-        action: deny
-      - pattern: "chmod 777"
-        action: deny
-
-    # Layer 2: Settings rules
     settings:
       - pattern: "file_write"
         target: "*.py"
         action: ask
-      - pattern: "file_write"
-        target: "config/*"
-        action: deny
       - pattern: "data_query"
-        target: "*"
         action: allow
 
-    # Layer 3: Hook rules (loaded from config/hooks/)
+    # Hook rules are loaded from config/hooks/
     hooks_enabled: true
 
 # ---------------------------------------------------------------------------

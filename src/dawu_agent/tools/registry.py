@@ -1,11 +1,11 @@
-"""Tool registry with lazy loading, partitioning, and batch execution."""
+"""Tool registry with lazy loading, partitioning, and result truncation."""
 
 from __future__ import annotations
 
-import asyncio
+import json
 from typing import Any
 
-from dawu_agent.tools.base import ConcurrencyMode, Tool, ToolResult
+from dawu_agent.tools.base import Tool, ToolResult
 
 
 class ToolRegistry:
@@ -14,7 +14,7 @@ class ToolRegistry:
     Features:
     - Dynamic registration/deregistration
     - Lazy loading for LLM context (send only relevant tools)
-    - Concurrency partitioning (read-only parallel, write serial)
+    - Deterministic tool ordering (protects prompt-cache prefixes)
     - Result truncation for large outputs
     """
 
@@ -34,7 +34,6 @@ class ToolRegistry:
         self._max_concurrent = max_concurrent
         self._max_result_chars = max_result_chars
         self._recently_used: list[str] = []
-        self._usage_count: dict[str, int] = {}
         # Per-tool trigger keywords (used to force-include a tool when the user
         # prompt contains any of its declared triggers, regardless of how LLM
         # would otherwise bias the selection).
@@ -82,15 +81,17 @@ class ToolRegistry:
         1. Always include core tools
         2. Include recently used tools
         3. If context_hint provided, include relevant tools by keyword matching
-        4. **Skill-priority hard rule** (see `_match_skill_triggers`): if any
-           registered skill's trigger keywords hit the user prompt, the web
-           search tools (`bing_search` / `baidu_search` / `tavily_search`)
-           are *removed* from the visible tool list. The rationale: if we
-           have a skill with an accurate data source for this domain, the
-           LLM must not fall back to public web search (which produces
-           noisier / less reliable answers for closed-domain questions
-           like "某高校的某指标").
+           and by registered skill triggers
+        4. **Skill-priority hard rule**: if any registered skill's trigger
+           keywords hit the user prompt, the web search tools are *removed*
+           from the visible tool list so the LLM cannot fall back to public
+           search for closed-domain questions.
         5. Respect limit
+
+        Ordering is the registration order (``dict`` insertion order), never
+        usage frequency: a stable tool list keeps the serialized prompt prefix
+        byte-identical across turns and restarts, which is what allows
+        provider-side prompt caching to hit.
         """
         selected = set(self._core_tools)
 
@@ -114,20 +115,10 @@ class ToolRegistry:
                     selected.add(name)
                     skill_triggers_hit.add(name)
 
-        # ------------------------------------------------------------------
-        # Skill-priority hard rule: if ANY skill's triggers matched the user
-        # prompt, suppress web search tools. This is deterministic — the LLM
-        # literally does not see `bing_search` / `baidu_search` / `tavily_search`
-        # as available tools, so it cannot fall back to network search even
-        # when the skill returns empty data.
-        #
-        # When no skill triggered (e.g. user asks about weather / current
-        # events), web search stays available.
-        #
-        # Side effect: stash the suppression event on `self` so the agent
-        # can pick it up via `consume_last_web_search_suppression()` and
-        # log via its own telemetry (the registry stays telemetry-agnostic).
-        # ------------------------------------------------------------------
+        # Skill-priority hard rule (see docstring).  Stash the suppression
+        # event on `self` so the agent can log it via
+        # `consume_last_web_search_suppression()` (registry stays
+        # telemetry-agnostic).
         if skill_triggers_hit:
             suppressed = selected & self._WEB_SEARCH_TOOLS
             if suppressed:
@@ -141,17 +132,10 @@ class ToolRegistry:
         else:
             self._last_web_search_suppression = None
 
-        # Sort by usage frequency (LRU-like)
-        sorted_tools = sorted(
-            selected,
-            key=lambda n: self._usage_count.get(n, 0),
-            reverse=True,
-        )
+        # Registration order is stable across turns and processes.
+        limited = [name for name in self._tools if name in selected][:limit]
 
-        # Apply limit
-        limited = sorted_tools[:limit]
-
-        return [self._tools[name].to_llm_definition() for name in limited if name in self._tools]
+        return [self._tools[name].to_llm_definition() for name in limited]
 
     def skill_triggers_match(self, context_hint: str) -> set[str]:
         """Return the set of skill tool names whose triggers match `context_hint`.
@@ -187,85 +171,42 @@ class ToolRegistry:
 
         # Track usage
         self._recently_used.append(name)
-        self._usage_count[name] = self._usage_count.get(name, 0) + 1
+        if len(self._recently_used) > 20:
+            del self._recently_used[:-20]
 
         try:
             result = await tool.execute(arguments)
-            # Apply truncation if needed
+            # String results are truncated in place so every consumer sees a
+            # bounded payload. Structured (dict/list) results keep their type;
+            # callers that need text use `render_result`, which truncates too.
             if isinstance(result.data, str) and len(result.data) > self._max_result_chars:
                 result = self._truncate_result(result)
             return result
         except Exception as e:
             return ToolResult.error(f"Tool execution failed: {e}")
 
-    async def execute_batch(self, calls: list[dict[str, Any]]) -> list[ToolResult]:
-        """Execute multiple tools with partitioning.
+    def render_result(self, result: ToolResult, max_chars: int | None = None) -> str:
+        """Render a tool result as bounded text for the LLM / event stream.
 
-        Partitioning algorithm:
-        1. Separate read-only and write tools
-        2. Execute read-only concurrently (up to max_concurrent)
-        3. Execute write tools serially
+        dict/list data is JSON-serialized (never Python repr) and then
+        head+tail truncated to ``max_chars`` like string results.
         """
-        reads = []
-        writes = []
-
-        for call in calls:
-            name = call.get("name", "")
-            tool = self._tools.get(name)
-            if tool is None:
-                continue
-
-            if tool.concurrency_mode == ConcurrencyMode.READ_ONLY:
-                reads.append(call)
-            else:
-                writes.append(call)
-
-        results = {}
-
-        # Phase 1: Execute reads concurrently in batches
-        for i in range(0, len(reads), self._max_concurrent):
-            batch = reads[i : i + self._max_concurrent]
-            batch_tasks = [
-                self._execute_single(call["name"], call.get("arguments", {}))
-                for call in batch
-            ]
-            batch_results = await asyncio.gather(*batch_tasks, return_exceptions=True)
-            for call, result in zip(batch, batch_results):
-                if isinstance(result, Exception):
-                    results[call["name"]] = ToolResult.error(str(result))
-                else:
-                    results[call["name"]] = result
-
-        # Phase 2: Execute writes serially
-        for call in writes:
-            name = call["name"]
-            results[name] = await self._execute_single(name, call.get("arguments", {}))
-
-        # Return in original order
-        return [results.get(call["name"], ToolResult.error("Missing result")) for call in calls]
-
-    async def _execute_single(self, name: str, arguments: dict[str, Any]) -> ToolResult:
-        """Execute single tool with error handling."""
-        tool = self._tools.get(name)
-        if tool is None:
-            return ToolResult.error(f"Tool '{name}' not found")
-
-        self._recently_used.append(name)
-        self._usage_count[name] = self._usage_count.get(name, 0) + 1
-
-        try:
-            result = await tool.execute(arguments)
-            if isinstance(result.data, str) and len(result.data) > self._max_result_chars:
-                result = self._truncate_result(result)
-            return result
-        except Exception as e:
-            return ToolResult.error(f"Execution failed: {e}")
+        if isinstance(result.data, str):
+            text = result.data
+        elif result.data is None:
+            text = result.error or ""
+        else:
+            text = json.dumps(result.data, ensure_ascii=False, default=str)
+        limit = max_chars or self._max_result_chars
+        if len(text) <= limit:
+            return text
+        head_len = int(limit * 0.4)
+        tail_len = int(limit * 0.4)
+        omitted = len(text) - head_len - tail_len
+        return f"{text[:head_len]}\n... [Omitted {omitted} characters] ...\n{text[-tail_len:]}"
 
     def _truncate_result(self, result: ToolResult) -> ToolResult:
         """Truncate long string results: keep head + tail, summarize middle."""
-        if not isinstance(result.data, str):
-            return result
-
         text = result.data
         max_chars = self._max_result_chars
 

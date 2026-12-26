@@ -50,7 +50,9 @@ class ModelRouter:
         self.scenario_map = scenario_map or {}
         self._clients: dict[str, ILLMClient] = {}
 
-    def route(self, task_description: str, context: dict[str, Any] | None = None) -> RoutingDecision:
+    def route(
+        self, task_description: str, context: dict[str, Any] | None = None
+    ) -> RoutingDecision:
         """Determine the best model for a given task.
 
         Uses keyword matching and context to select scenario.

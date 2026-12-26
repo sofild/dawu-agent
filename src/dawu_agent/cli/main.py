@@ -90,19 +90,13 @@ def run(
 async def _interactive_loop(settings, telemetry) -> None:
     """Run the interactive agent loop with streaming event output."""
     from dawu_agent.core.agent import Agent
-    from dawu_agent.core.events import (
-        AssistantTextEvent,
-        CompactionEvent,
-        ErrorEvent,
-        FinalResponseEvent,
-        StateChangeEvent,
-        ToolResultEvent,
-        ToolUseEvent,
-        TurnStartEvent,
-    )
 
     agent = Agent(settings=settings, telemetry=telemetry)
     await agent.initialize()
+    # ASK permission decisions (default mode: write/execute tools) are
+    # confirmed on the console by `_stream_to_console`, which answers via
+    # `agent.respond_permission()`. The agent waits up to 5 minutes per call.
+    agent.set_permission_responder(None, timeout_seconds=300.0)
 
     session_id = (
         agent._session_log.session_id
@@ -169,6 +163,7 @@ async def _stream_to_console(
         CompactionEvent,
         ErrorEvent,
         FinalResponseEvent,
+        PermissionRequestEvent,
         StateChangeEvent,
         ToolResultEvent,
         ToolUseEvent,
@@ -231,12 +226,12 @@ async def _stream_to_console(
                             preview += "…"
                         if event.is_error:
                             console.print(
-                                f"[red]❌ 工具失败:[/red] ", end=""
+                                "[red]❌ 工具失败:[/red] ", end=""
                             )
                             console.print(preview, markup=False, highlight=False)
                         else:
                             console.print(
-                                f"[dim]📦 结果(前 200 字):[/dim] ", end=""
+                                "[dim]📦 结果(前 200 字):[/dim] ", end=""
                             )
                             console.print(preview, markup=False, highlight=False)
                     finally:
@@ -246,6 +241,27 @@ async def _stream_to_console(
                     spinner_ctx.stop()
                     try:
                         console.print(f"[dim]🗜 上下文压缩: {event.detail}[/dim]")
+                    finally:
+                        spinner_ctx.start()
+
+                elif isinstance(event, PermissionRequestEvent):
+                    spinner_ctx.stop()
+                    try:
+                        from rich.prompt import Confirm
+
+                        arg_preview = str(event.tool_input)
+                        if len(arg_preview) > 160:
+                            arg_preview = arg_preview[:160] + "…"
+                        approved = Confirm.ask(
+                            f"[yellow]🔐 请求执行工具[/yellow] [bold]{event.tool_name}[/bold] "
+                            f"[dim]({arg_preview})[/dim]\n"
+                            f"[dim]原因: {event.reason}[/dim] 允许执行？",
+                            default=False,
+                        )
+                        agent.respond_permission(approved, tool_use_id=event.tool_use_id)
+                        console.print(
+                            "[green]✓ 已允许[/green]" if approved else "[red]✗ 已拒绝[/red]"
+                        )
                     finally:
                         spinner_ctx.start()
 
@@ -268,9 +284,8 @@ async def _stream_to_console(
                         turn=event.turn,
                     )
 
-                elif isinstance(event, FinalResponseEvent):
-                    if event.text:
-                        final_parts.append(event.text)
+                elif isinstance(event, FinalResponseEvent) and event.text:
+                    final_parts.append(event.text)
         except Exception as e:
             # Re-raise so the outer loop's handler can log/display it; we
             # also surface a single line so the user knows the run aborted.
@@ -294,6 +309,7 @@ def server(
 ) -> None:
     """Start the Dawu Agent API server."""
     import uvicorn
+
     from dawu_agent.server.app import create_app
 
     loader = ConfigLoader(config_dir=config)

@@ -1,10 +1,11 @@
 """Tests for agent core loop."""
 
+
 import pytest
-import asyncio
+
 from dawu_agent.config.loader import Settings
-from dawu_agent.observability.telemetry import TelemetryManager
 from dawu_agent.core.agent import Agent
+from dawu_agent.observability.telemetry import TelemetryManager
 
 
 class TestAgent:

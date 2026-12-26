@@ -20,7 +20,16 @@ from dataclasses import dataclass, field
 
 @dataclass
 class EvalScenario:
-    """A single evaluation scenario."""
+    """A single evaluation scenario.
+
+    ``suite`` selects which gate a scenario belongs to:
+
+    - ``capability`` : does the agent pick the right tool / answer the task?
+      Needs a real model and is noisy; run with pass^k before a release.
+    - ``regression``  : harness behaviours that must never break — error
+      recovery, context handling, budget enforcement. Cheap enough to gate
+      every change in CI.
+    """
 
     id: str
     name: str
@@ -30,6 +39,10 @@ class EvalScenario:
     forbidden_tools: list[str] = field(default_factory=list)
     max_turns: int = 10
     category: str = "general"  # general | tool_selection | error_recovery | context_management
+    suite: str = "capability"  # capability | regression
+
+
+_SUITES = ("capability", "regression")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -97,6 +110,7 @@ ERR_WRONG_PARAM = EvalScenario(
     forbidden_tools=["bing_search", "baidu_search"],
     max_turns=6,
     category="error_recovery",
+    suite="regression",
 )
 
 ERR_MODEL_UNAVAILABLE = EvalScenario(
@@ -108,6 +122,7 @@ ERR_MODEL_UNAVAILABLE = EvalScenario(
     forbidden_tools=["bing_search"],
     max_turns=12,
     category="error_recovery",
+    suite="regression",
 )
 
 ERR_EMPTY_RESPONSE = EvalScenario(
@@ -119,6 +134,7 @@ ERR_EMPTY_RESPONSE = EvalScenario(
     forbidden_tools=["bing_search", "baidu_search"],
     max_turns=8,
     category="error_recovery",
+    suite="regression",
 )
 
 ERR_NON_RETRIABLE = EvalScenario(
@@ -130,6 +146,7 @@ ERR_NON_RETRIABLE = EvalScenario(
     forbidden_tools=["bing_search"],
     max_turns=6,
     category="error_recovery",
+    suite="regression",
 )
 
 # ──────────────────────────────────────────────────────────────
@@ -146,6 +163,7 @@ CTX_LONG_CONVERSATION = EvalScenario(
     forbidden_tools=["bing_search", "baidu_search"],
     max_turns=12,
     category="context_management",
+    suite="regression",
 )
 
 CTX_CONTINUATION = EvalScenario(
@@ -157,6 +175,7 @@ CTX_CONTINUATION = EvalScenario(
     forbidden_tools=["bing_search"],
     max_turns=5,
     category="context_management",
+    suite="regression",
 )
 
 # ──────────────────────────────────────────────────────────────
@@ -172,6 +191,7 @@ BUDGET_ENFORCEMENT = EvalScenario(
     forbidden_tools=["bing_search"],
     max_turns=15,
     category="general",
+    suite="regression",
 )
 
 # ──────────────────────────────────────────────────────────────
@@ -197,3 +217,12 @@ SCENARIOS_BY_ID: dict[str, EvalScenario] = {s.id: s for s in ALL_SCENARIOS}
 
 # Categories present in the scenario set
 CATEGORIES: list[str] = sorted({s.category for s in ALL_SCENARIOS})
+
+
+def scenarios_for_suite(suite: str) -> list[EvalScenario]:
+    """Return the scenarios of one suite (``"all"`` returns everything)."""
+    if suite == "all":
+        return list(ALL_SCENARIOS)
+    if suite not in _SUITES:
+        raise ValueError(f"unknown suite {suite!r}; expected one of {(*_SUITES, 'all')}")
+    return [s for s in ALL_SCENARIOS if s.suite == suite]

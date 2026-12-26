@@ -23,13 +23,15 @@ class BingSearchTool(Tool):
             "Search the web using Bing to retrieve publicly available information. "
             "Use this when the user asks about current events, facts, or data not "
             "available in the local context. "
-            "Do NOT use this for local file operations or data analysis - use file_read or data_query instead.\n"
+            "Do NOT use this for local file operations or data analysis - use file_read "
+            "or data_query instead.\n"
             "When the user mentions time (today, yesterday, this week, this month, etc.), "
             "pass the time_range parameter to filter results by time.\n"
             "Parameters:\n"
             "  - query (string, required): Search keywords\n"
             "  - max_results (integer, optional): Maximum results to return (default 10, max 20)\n"
-            "  - time_range (string, optional): Time filter - 'day', 'week', 'month', 'year'\n"
+            "  - time_range (string, optional): Time filter - 'day', 'week', 'month', "
+            "'year'\n"
             "Returns: List of search results with title, url, and snippet"
         )
 
@@ -52,7 +54,10 @@ class BingSearchTool(Tool):
                 "time_range": {
                     "type": "string",
                     "enum": ["day", "week", "month", "year"],
-                    "description": "Time filter: day=last 24h, week=last 7d, month=last 30d, year=last 365d",
+                    "description": (
+                        "Time filter: day=last 24h, week=last 7d, month=last 30d, "
+                        "year=last 365d"
+                    ),
                 },
             },
             "required": ["query"],
@@ -73,6 +78,7 @@ class BingSearchTool(Tool):
             time_range = arguments.get("time_range")
 
             from urllib.parse import quote
+
             from lxml import html
 
             search_url = f"https://www.bing.com/search?q={quote(query)}"
@@ -162,7 +168,8 @@ class BaiduSearchTool(Tool):
             "Parameters:\n"
             "  - query (string, required): Search keywords\n"
             "  - max_results (integer, optional): Maximum results (default 10, max 50)\n"
-            "  - freshness (string, optional): Time filter - 'pd'(day), 'pw'(week), 'pm'(month), 'py'(year)\n"
+            "  - freshness (string, optional): Time filter - 'pd'(day), 'pw'(week), "
+            "'pm'(month), 'py'(year)\n"
             "Returns: List of search results with title, url, and content"
         )
 

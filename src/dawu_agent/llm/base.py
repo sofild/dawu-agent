@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 
 @dataclass
@@ -85,17 +88,19 @@ class ILLMClient(ABC):
         messages: list[Message],
         tools: list[dict] | None = None,
     ) -> LLMResponse:
-        """Synchronous chat interface."""
-        import asyncio
+        """Synchronous chat interface.
 
+        When called from inside a running event loop, the request runs on a
+        worker thread with its own loop so that sync-by-design callers
+        (coordinator, DSPy bridge) keep working.
+        """
         try:
-            loop = asyncio.get_running_loop()
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                return pool.submit(asyncio.run, self.chat(messages, tools)).result()
+            asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(self.chat(messages, tools))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, self.chat(messages, tools)).result()
 
     @abstractmethod
     def count_tokens(self, messages: list[Message]) -> int:

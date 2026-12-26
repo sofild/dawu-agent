@@ -168,7 +168,7 @@ class Coordinator:
             ]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            for subtask, result in zip(ready, results):
+            for subtask, result in zip(ready, results, strict=False):
                 pending.remove(subtask)
                 if isinstance(result, Exception):
                     completed[subtask.id] = TaskResult(

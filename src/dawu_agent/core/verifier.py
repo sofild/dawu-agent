@@ -1,4 +1,4 @@
-"""Deterministic verifier for tool execution results (v4 CONTINUE-SITE-8).
+"""Deterministic verifier for tool execution results (CONTINUE SITE 5).
 
 The verifier runs after tool execution and checks if the result is acceptable.
 On failure, it returns structured feedback that is injected into the next turn's
@@ -83,7 +83,9 @@ class DefaultVerifierCheck(VerifierCheck):
                 return VerificationResult(
                     passed=False,
                     failure_detail="tool_result.data is None for a non-optional tool",
-                    suggested_fix="Retry the tool call; the tool may have a transient data-fetch issue.",
+                    suggested_fix=(
+                        "Retry the tool call; the tool may have a transient data-fetch issue."
+                    ),
                     sensor_context={"tool_name": tool_name},
                 )
             if isinstance(tool_result.data, (str, list, dict)) and len(tool_result.data) == 0:
@@ -98,7 +100,7 @@ class DefaultVerifierCheck(VerifierCheck):
 
 
 class Verifier:
-    """Deterministic verifier for tool execution results (v4 CONTINUE-SITE-8).
+    """Deterministic verifier for tool execution results (CONTINUE SITE 5).
 
     Runs registered checks in order.  The first failing check short-circuits and
     its :class:`VerificationResult` is returned.  Tracks consecutive failures per

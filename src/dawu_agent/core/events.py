@@ -85,11 +85,44 @@ class ToolUseEvent(AgentEvent):
     tool_input: dict[str, Any] = field(default_factory=dict)
     tool_use_id: str = ""
 
-    def __init__(self, tool_name: str = "", tool_input: dict | None = None, tool_use_id: str = "") -> None:
+    def __init__(
+        self,
+        tool_name: str = "",
+        tool_input: dict | None = None,
+        tool_use_id: str = "",
+    ) -> None:
         super().__init__(type="tool_use")
         self.tool_name = tool_name
         self.tool_input = tool_input or {}
         self.tool_use_id = tool_use_id
+
+
+@dataclass
+class PermissionRequestEvent(AgentEvent):
+    """A tool call is waiting for the user's approval (ASK decision).
+
+    Consumers answer through ``Agent.respond_permission(approved=...)`` using
+    ``tool_use_id``; without an answer the agent denies the call after the
+    permission timeout (deny wins over allow).
+    """
+
+    tool_name: str = ""
+    tool_input: dict[str, Any] = field(default_factory=dict)
+    tool_use_id: str = ""
+    reason: str = ""
+
+    def __init__(
+        self,
+        tool_name: str = "",
+        tool_input: dict | None = None,
+        tool_use_id: str = "",
+        reason: str = "",
+    ) -> None:
+        super().__init__(type="permission_request")
+        self.tool_name = tool_name
+        self.tool_input = tool_input or {}
+        self.tool_use_id = tool_use_id
+        self.reason = reason
 
 
 @dataclass
@@ -116,7 +149,13 @@ class ErrorEvent(AgentEvent):
     action: str = ""
     detail: str = ""
 
-    def __init__(self, error_type: str = "", turn: int = 0, action: str = "", detail: str = "") -> None:
+    def __init__(
+        self,
+        error_type: str = "",
+        turn: int = 0,
+        action: str = "",
+        detail: str = "",
+    ) -> None:
         super().__init__(type="error")
         self.error_type = error_type
         self.turn = turn

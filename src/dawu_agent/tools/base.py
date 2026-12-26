@@ -38,7 +38,9 @@ class ToolResult:
     truncated_info: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def ok(cls, data: Any, truncated: bool = False, truncated_info: dict | None = None) -> "ToolResult":
+    def ok(
+        cls, data: Any, truncated: bool = False, truncated_info: dict | None = None
+    ) -> ToolResult:
         return cls(
             success=True,
             data=data,
@@ -46,8 +48,10 @@ class ToolResult:
             truncated_info=truncated_info or {},
         )
 
+    # Shares its name with the `error` field on purpose: `result.error` reads
+    # the message, `ToolResult.error(...)` builds a failed result.
     @classmethod
-    def error(cls, message: str) -> "ToolResult":
+    def error(cls, message: str) -> ToolResult:  # noqa: F811
         return cls(success=False, error=message)
 
 

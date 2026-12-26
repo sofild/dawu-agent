@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from enum import Enum
+from enum import IntEnum
 
 
-class DegradationLevel(Enum):
+class DegradationLevel(IntEnum):
     """Four-level degradation chain, applied in order."""
 
     NONE = 0
@@ -68,6 +68,9 @@ class BudgetConfig:
     max_wall_time_seconds: float = 0.0
     # Ratio at which to start degradation (e.g. 0.8 = 80% of budget).
     degradation_trigger_ratio: float = 0.8
+    # Optional USD cost per 1k tokens; when set, `record_tokens` also accrues
+    # cost so `max_cost_usd` can be enforced without provider billing data.
+    cost_per_1k_tokens: float = 0.0
 
 
 class Budget:
@@ -99,7 +102,12 @@ class Budget:
     # ── Recording ────────────────────────────────────────────────
 
     def record_tokens(self, count: int) -> None:
+        """Record cumulative token spend (input + output for a completed call)."""
+        if count <= 0:
+            return
         self._tokens_used += count
+        if self.config.cost_per_1k_tokens > 0:
+            self._cost_used += count / 1000 * self.config.cost_per_1k_tokens
 
     def record_cost(self, cost: float) -> None:
         self._cost_used += cost
@@ -175,7 +183,8 @@ class Budget:
         if usage.turns_budget > 0 and usage.turns_used >= usage.turns_budget:
             return f"turn budget exceeded ({usage.turns_used}/{usage.turns_budget})"
         if usage.wall_time_budget > 0 and usage.wall_time_seconds >= usage.wall_time_budget:
-            return f"time budget exceeded ({usage.wall_time_seconds:.1f}s/{usage.wall_time_budget:.1f}s)"
+            elapsed, limit = usage.wall_time_seconds, usage.wall_time_budget
+            return f"time budget exceeded ({elapsed:.1f}s/{limit:.1f}s)"
         return "budget exceeded"
 
     # ── Internal ────────────────────────────────────────────────

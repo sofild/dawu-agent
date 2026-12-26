@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,10 +168,7 @@ class MemoryManager:
             m.content[:200] for m in messages[-5:] if m.role in ("user", "assistant")
         )
 
-        if current_task:
-            query = f"{current_task} {recent_text}"
-        else:
-            query = recent_text
+        query = f"{current_task} {recent_text}" if current_task else recent_text
 
         # Search all categories
         all_results = await self.search(query, n_results=self.max_results * 2)

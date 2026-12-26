@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +113,11 @@ class DataQueryTool(Tool):
 
             elif query_type == "sql":
                 try:
-                    result = df.query(operation) if "@" not in operation else pd.read_sql(operation, None)
+                    result = (
+                        df.query(operation)
+                        if "@" not in operation
+                        else pd.read_sql(operation, None)
+                    )
                     output = f"Shape: {result.shape}\n\n{result.head(50).to_string()}"
                 except Exception as e:
                     return ToolResult.error(f"SQL query failed: {e}")
@@ -180,7 +182,10 @@ class DataVisualizeTool(Tool):
                     "description": "Type of chart to generate",
                 },
                 "x_column": {"type": "string", "description": "Column for x-axis"},
-                "y_column": {"type": "string", "description": "Column for y-axis (optional for histogram)"},
+                "y_column": {
+                    "type": "string",
+                    "description": "Column for y-axis (optional for histogram)",
+                },
                 "output_path": {"type": "string", "description": "Path to save chart image"},
             },
             "required": ["source", "chart_type", "x_column", "output_path"],
@@ -196,8 +201,8 @@ class DataVisualizeTool(Tool):
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
         try:
-            import pandas as pd
             import matplotlib
+            import pandas as pd
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
         except ImportError as e:
@@ -297,7 +302,11 @@ class ReportGenerateTool(Tool):
                     },
                     "description": "Report sections",
                 },
-                "format": {"type": "string", "enum": ["markdown", "html"], "description": "Output format"},
+                "format": {
+                    "type": "string",
+                    "enum": ["markdown", "html"],
+                    "description": "Output format",
+                },
                 "output_path": {"type": "string", "description": "Path to save report"},
             },
             "required": ["title", "sections", "format", "output_path"],
