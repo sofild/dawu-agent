@@ -13,6 +13,17 @@ from dawu_agent.data.dialects.generic import GenericAdapter
 class SQLiteAdapter(GenericAdapter):
     name = "sqlite"
 
+    # Schema catalog and table-valued PRAGMA functions: read-only, never archived.
+    SYSTEM_TABLES = frozenset(
+        {"sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"}
+    )
+
+    def is_introspection_object(self, schema: str, table: str) -> bool:
+        name = table.lower()
+        if name in self.SYSTEM_TABLES or name.startswith("pragma_"):
+            return True
+        return super().is_introspection_object(schema, table)
+
     def list_tables(
         self, conn: Connection, include_schemas: list[str] | None = None
     ) -> list[TableMeta]:

@@ -1,13 +1,22 @@
 """Tests for configuration management."""
 
+import os
+
 import pytest
 
+import dawu_agent.config.loader as loader_module
 from dawu_agent.config.loader import ConfigLoader, PermissionsSettings
 
 
 class TestConfigLoader:
-    def test_load_default_settings(self):
-        """Test loading settings with defaults."""
+    def test_load_default_settings(self, monkeypatch):
+        """Test loading settings with defaults (isolated from a local .env)."""
+        # A developer .env pointed at a real model must not change what
+        # "defaults" means: skip dotenv and clear model-related env vars.
+        monkeypatch.setattr(loader_module, "load_dotenv", lambda *a, **k: None)
+        for key in list(os.environ):
+            if key.startswith(("MODEL_", "FALLBACK_", "LLM_")):
+                monkeypatch.delenv(key, raising=False)
         loader = ConfigLoader()
         settings = loader.load(env="development")
 

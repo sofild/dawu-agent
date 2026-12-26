@@ -24,6 +24,8 @@ Four graders are provided:
 from __future__ import annotations
 
 import json
+from itertools import combinations
+from math import comb
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +129,8 @@ def grade_tool_selection(
     Scoring:
         - Start at 1.0.
         - For each expected tool NOT called: subtract ``1 / len(expected)``.
+        - ``expected_any_tools`` (an alternative group) counts as one expected
+          item and scores 0 when none of them was called.
         - For each forbidden tool called: subtract 0.5 (capped at 1.0 total).
         - Clamp to [0, 1].
         - Pass if score == 1.0.
@@ -139,20 +143,28 @@ def grade_tool_selection(
         if tool not in called_set:
             missing.append(tool)
 
+    any_missing = bool(scenario.expected_any_tools) and not (
+        set(scenario.expected_any_tools) & called_set
+    )
+
     forbidden_called: list[str] = []
     for tool in scenario.forbidden_tools:
         if tool in called_set:
             forbidden_called.append(tool)
 
     score = 1.0
-    if scenario.expected_tools:
-        score -= len(missing) / len(scenario.expected_tools)
+    expected_count = len(scenario.expected_tools) + (1 if scenario.expected_any_tools else 0)
+    if expected_count:
+        score -= (len(missing) + int(any_missing)) / expected_count
     score -= min(len(forbidden_called) * 0.5, 1.0)
     score = max(0.0, min(1.0, score))
 
     parts: list[str] = []
     if missing:
         parts.append(f"missing expected tools: {missing}")
+    if any_missing:
+        alternatives = scenario.expected_any_tools
+        parts.append(f"none of the expected alternative tools called: {alternatives}")
     if forbidden_called:
         parts.append(f"called forbidden tools: {forbidden_called}")
     if not parts:
@@ -333,6 +345,28 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[tuple]:
     return sorted(normalized, key=repr)
 
 
+def _projection_match(rows: list[dict[str, Any]], expected_key: list[tuple]) -> list[str] | None:
+    """Return a column subset of ``rows`` that reproduces the gold result, else None.
+
+    A correct-but-richer query (gold value plus extra context columns such as
+    COUNT / AVG) is still an execution match: projecting the agent's result
+    onto the gold's column count must yield the gold rows.
+    """
+    if not rows or not expected_key:
+        return None
+    gold_cols = len(expected_key[0])
+    columns = list(rows[0].keys())
+    if gold_cols == 0 or gold_cols > len(columns):
+        return None
+    if comb(len(columns), gold_cols) > 200:
+        return None
+    for subset in combinations(columns, gold_cols):
+        projected = [{c: row[c] for c in subset} for row in rows]
+        if _normalize_rows(projected) == expected_key:
+            return list(subset)
+    return None
+
+
 def _extract_executed_sql(events: list[AgentEvent]) -> list[str]:
     """SQL the agent executed, in order.
 
@@ -368,7 +402,8 @@ def grade_execution_accuracy(scenario: EvalScenario, events: list[AgentEvent]) -
 
     - Answerable question: every SQL the agent executed is re-run against the
       fixture; pass when any result set equals the gold result (order and float
-      noise ignored), so a differently written but correct query still passes.
+      noise ignored), or projects onto it (gold columns among extra ones such
+      as COUNT / AVG), so a differently written but correct query passes.
       A query that runs but returns something else scores 0.5; no SQL at all 0.
     - ``expected_sql`` empty: the question *cannot* be answered from the data.
       Pass only if the final response says so (``expected_keywords``).
@@ -403,6 +438,13 @@ def grade_execution_accuracy(scenario: EvalScenario, events: list[AgentEvent]) -
         executed += 1
         if _normalize_rows(rows) == expected_key:
             return _result(True, 1.0, f"executed SQL reproduces the gold result ({sql[:60]!r})")
+        projection = _projection_match(rows, expected_key)
+        if projection is not None:
+            return _result(
+                True,
+                1.0,
+                f"executed SQL reproduces the gold result on columns {projection} ({sql[:60]!r})",
+            )
     if executed:
         return _result(
             False, 0.5, f"{executed} SQL statement(s) ran but none matched the gold result"

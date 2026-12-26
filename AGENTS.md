@@ -12,13 +12,14 @@
 | 配置 | `config/development.yaml` + `.env` | `${VAR}` 未设置时为空串；`${VAR:-default}` 可给默认值；`tools.mcp_servers` 中 `enabled: true` 的服务器在 Agent 初始化时连接（有超时，失败不阻断启动）；`data:` 段配置外部数据源/目录/预算，`mcp_server:` 段配置数据 MCP 服务端 |
 | Lint | `ruff check src evals tests` → 0 错误 | 规则集 E/F/I/N/W/UP/B/C4/SIM，行宽 100；`cli/main.py`、`server/app.py` 对 B008 豁免 |
 | 类型检查 | `mypy src` 约 247 个历史错误 | 目标是「不新增」，不是清零 |
-| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 254 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层） |
-| 评测 | `PYTHONPATH=src python evals/run.py --suite regression --k 1`；`--check-golden` | regression 需要真实模型 Key；`--check-golden` 只跑 data_qa 黄金集 SQL 校验，无需 Key；pass^k 语义，基线在 `evals/baseline.json` |
+| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 273 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层）；主循环测试用 `tests/test_loop_guards.py` 的脚本化 LLM harness，不要走 `Agent.initialize()` |
+| 评测 | `PYTHONPATH=src python evals/run.py --suite regression --k 1`；`--check-golden` | regression 需要真实模型 Key；`--check-golden` 只跑 data_qa 黄金集 SQL 校验，无需 Key；pass^k 语义，基线在 `evals/baseline.json`；`--suite data_qa` 每次会在临时目录自动 survey 金标库、确认外键、写入 gmv 指标并放行 ASK 权限（模型走 `data_plan_and_execute` 或 `run_readonly_sql` 都算通过 tool_selection） |
 | CI | `.github/workflows/ci.yml` | test → build；`eval-gate` 仅在配置 `EVAL_MODEL_API_KEY` 时运行 |
 
 ## 架构一句话
 
-`core/agent.py` 是唯一的推理主循环（状态机 + 8 个 continue site，见模块 docstring）；
+`core/agent.py` 是唯一的推理主循环（状态机 + 8 个 continue site + 2 个一次性作答门，见模块 docstring）；
+Agent 结束的唯一正常路径是"模型本轮不调工具"，作答门只在零工具直答（且命中工具触发词）或工具全失败后作答时各拦一次；
 工具经 `tools/registry.py` 注册与执行；上下文由 `context/compression.py` 的
 四级流水线管理（Mask → Snip → Collapse → Autocompact）；安全由
 `security/permissions.py` 的规则层级决定（硬编码拒绝 > 用户拒绝 > 询问 > 允许）。
@@ -67,7 +68,10 @@ skill 优先块），不要在 agent.py 里再堆这类辅助函数。
 ## 已知环境问题
 
 - `tests/test_agent.py` 在本机触发 chromadb/onnxruntime 原生崩溃（退出码 0xC0000005），
-  本地验证时先 `--ignore` 它；其余测试文件可正常运行。
+  本地验证时先 `--ignore` 它；其余测试文件可正常运行。主循环级别的测试放
+  `tests/test_loop_guards.py`（直接注入脚本化 LLM，不调用 `initialize()`）。
+- `ToolResult.error` 既是字段又是同名 classmethod，dataclass 会把 classmethod 当成字段默认值；
+  `__post_init__` 已做归一化，新增类似"字段 + 同名构造器"的模式时要留意。
 - `mypy src` 存在历史错误，提交前只需确认没有新增。
 
 ## 提交前检查清单

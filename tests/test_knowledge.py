@@ -97,3 +97,19 @@ class TestKnowledgeBase:
         assert block.startswith("【rules.md › 退款】")
         assert len(block) <= 120
         assert kb.render("完全不相关的话题xyz", source="shop") == ""
+
+    def test_failing_embedder_degrades_to_lexical_search(self, tmp_path):
+        _write(tmp_path / "shop" / "rules.md", "# 退款规则\n退款订单不计入 GMV。\n")
+
+        class Broken:
+            calls = 0
+
+            def embed(self, texts):
+                Broken.calls += 1
+                raise RuntimeError("404 Not Found /embeddings")
+
+        kb = KnowledgeBase(tmp_path, embedder=Broken())
+        hits = kb.search("退款规则", source="shop")
+        assert hits and "退款订单不计入" in hits[0]["text"]
+        kb.search("GMV", source="shop")
+        assert Broken.calls == 1  # provider dropped after the first failure

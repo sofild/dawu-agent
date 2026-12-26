@@ -20,12 +20,15 @@ changes, so repeated searches within one process cost nothing.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from dawu_agent.context.embeddings import EmbeddingProvider, cosine
+
+logger = logging.getLogger(__name__)
 
 SHARED_SOURCE = "shared"
 _CHUNK_CHARS = 800
@@ -141,6 +144,8 @@ class KnowledgeBase:
         self.embedder = embedder
         self._cache: dict[Path, tuple[float, int, list[KnowledgeChunk]]] = {}
         self._vectors: dict[tuple[str, int], list[float]] = {}
+        # Flipped by the first provider failure; retrieval then stays lexical.
+        self._embedder_broken = False
 
     def sources(self) -> list[str]:
         """Source names that have a knowledge directory (``shared`` excluded)."""
@@ -181,14 +186,15 @@ class KnowledgeBase:
         target = tokenize(query)
         if not target:
             return []
-        query_vector = self.embedder.embed([query])[0] if self.embedder else None
+        query_vector = self._embed_query(query)
         scored: list[tuple[float, int, KnowledgeChunk]] = []
         for chunk in self.chunks(source):
             coverage = len(target & tokenize(chunk.title + "\n" + chunk.text)) / len(target)
             score = coverage
-            if query_vector is not None:
-                score = 0.5 * coverage + 0.5 * max(cosine(query_vector, self._vector(chunk)), 0.0)
-            if score > (0.15 if query_vector is not None else 0):
+            vector = self._vector(chunk) if query_vector is not None else None
+            if vector is not None:
+                score = 0.5 * coverage + 0.5 * max(cosine(query_vector, vector), 0.0)
+            if score > (0.15 if vector is not None else 0):
                 scored.append((score, len(chunk.text), chunk))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [
@@ -196,11 +202,30 @@ class KnowledgeBase:
             for score, _length, chunk in scored[:top_k]
         ]
 
-    def _vector(self, chunk: KnowledgeChunk) -> list[float]:
-        assert self.embedder is not None
+    def _embed_query(self, query: str) -> list[float] | None:
+        """Embed the query, or None when embeddings are off or the provider fails.
+
+        Embeddings are best-effort: a gateway without an ``/embeddings`` route
+        (DeepSeek, for example) must degrade to lexical retrieval, not raise
+        out of the tool that called us. The provider is dropped for the rest
+        of this process after the first failure.
+        """
+        if self.embedder is None or self._embedder_broken:
+            return None
+        try:
+            return self.embedder.embed([query])[0]
+        except Exception as e:  # noqa: BLE001 - any provider error means "no vectors"
+            self._embedder_broken = True
+            logger.warning("knowledge.embeddings_unavailable error=%s", e)
+            return None
+
+    def _vector(self, chunk: KnowledgeChunk) -> list[float] | None:
         key = (chunk.file, chunk.line)
         if key not in self._vectors:
-            self._vectors[key] = self.embedder.embed([chunk.title + "\n" + chunk.text])[0]
+            vector = self._embed_query(chunk.title + "\n" + chunk.text)
+            if vector is None:
+                return None
+            self._vectors[key] = vector
         return self._vectors[key]
 
     def render(self, query: str, source: str = "", top_k: int = 3, max_chars: int = 1500) -> str:

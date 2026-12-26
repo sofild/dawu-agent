@@ -24,6 +24,7 @@ from sqlalchemy import text
 from dawu_agent.data.access import TablePolicy
 from dawu_agent.data.budget import DataBudget
 from dawu_agent.data.connections import ConnectionManager, dialect_of
+from dawu_agent.data.dialects import get_adapter
 from dawu_agent.data.privacy import mask_rows
 from dawu_agent.data.sqlguard import SQLGuard, TableResolver
 
@@ -166,8 +167,13 @@ class ReadOnlyExecutor:
         """Column resolver bound to one source; None skips checks for unsurveyed sources."""
         if self.catalog is None or not self.catalog.list_tables(source):
             return None
+        adapter = get_adapter(dialect_of(self.manager.get_source(source).url))
 
         def resolve(schema: str, table: str) -> set[str] | None:
+            # System objects (sqlite_master, information_schema.*) are legal
+            # SELECT targets the catalog never archives: skip, don't reject.
+            if adapter.is_introspection_object(schema, table):
+                return set()
             columns = None
             if self.catalog is not None:
                 columns = self.catalog.get_table_columns(source, schema or "", table)

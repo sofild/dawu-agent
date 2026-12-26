@@ -37,6 +37,14 @@ class ToolResult:
     truncated: bool = False
     truncated_info: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # The `error` classmethod below shares this field's name; dataclasses
+        # then pick the classmethod as the field default (even with an explicit
+        # `field(default=None)` on 3.10), so every `.ok()` result would carry a
+        # non-None `error` and fail verification. Normalise it here.
+        if self.error is not None and not isinstance(self.error, str):
+            self.error = None
+
     @classmethod
     def ok(
         cls, data: Any, truncated: bool = False, truncated_info: dict | None = None

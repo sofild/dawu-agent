@@ -63,6 +63,13 @@ class DialectAdapter(ABC):
         """Return index names for one table (best effort, never fatal)."""
         return []
 
+    def is_introspection_object(self, schema: str, table: str) -> bool:
+        """True for read-only system objects that are legitimate SELECT targets
+        although the survey never archives them (``sqlite_master``,
+        ``information_schema.columns`` ...). The SQL validator skips the
+        catalog check for them instead of rejecting the query."""
+        return False
+
     def row_estimate(self, conn: Connection, schema: str, table: str) -> int | None:
         """Estimate the row count without a full scan; None when unknown."""
         return self._capped_count(conn, schema, table, cap=10_001)

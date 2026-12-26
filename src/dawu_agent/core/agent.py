@@ -11,6 +11,16 @@ Continue sites (every place the loop decides to "continue" instead of ending):
     7. Rate limited              — fallback model or backoff
     8. Retriable error           — backoff, then retry
 
+Two one-shot final-answer guards sit in front of the final-response exit.
+They also "continue", but at most once per session (A) or per failure
+streak (B), so they can never loop:
+
+    A. Zero-tool answer          — the model answered without any tool call
+                                   although the user's words matched tool triggers
+    B. All-tools-failed answer   — the model answered right after a turn in
+                                   which every tool call failed (unless the
+                                   failures were the user's own permission denies)
+
 Each site reconstructs its inputs from ``AgentRunState`` so a paused or
 expired session can be resumed from the session log.
 """
@@ -120,6 +130,9 @@ class Agent:
         # Budget tracking with four-level degradation chain
         self._budget: Budget | None = None
         self._budget_downgraded = False
+        # (failed, denied, total) tool calls of the most recent tool turn;
+        # feeds the all-tools-failed final-answer guard.
+        self._last_turn_tools: tuple[int, int, int] = (0, 0, 0)
         # Deterministic verification (CONTINUE-SITE-5)
         self._verifier: Verifier | None = None
         # Security
@@ -532,6 +545,8 @@ class Agent:
                 self._state.consecutive_errors = 0
                 self._state.has_attempted_reactive_compact = False
                 self._state.session_started_at = time.monotonic()
+                self._state.reset_answer_guards()
+                self._last_turn_tools = (0, 0, 0)
                 yield StateChangeEvent(old="idle", new="running")
                 self._session_log.append(StateChangeEvent(old="idle", new="running"))
 
@@ -756,13 +771,13 @@ class Agent:
 
                     # -----------------------------------------------------------
                     # CONTINUE SITE 3: Stream interrupted / empty response
-                    # No finish_reason (connection drop) or an empty reply
-                    # after tool results → retry with a continuation prompt.
+                    # No finish_reason (connection drop), or an empty reply
+                    # with or without tool results — never accept "" as the
+                    # final answer. Retry with a continuation prompt.
                     # -----------------------------------------------------------
                     has_tool_results = any(m.role == "tool" for m in self._state.messages)
                     if not tool_calls_buffer and (
-                        last_finish_reason is None
-                        or (not final_text and has_tool_results)
+                        last_finish_reason is None or not final_text
                     ):
                         if self._state.check_max_errors():
                             self._state.status = AgentState.ERROR
@@ -778,15 +793,16 @@ class Agent:
                         reason = (
                             "stream_interrupted" if last_finish_reason is None else "empty_response"
                         )
+                        continuation = (
+                            "Please continue. Provide your analysis based on the "
+                            "tool results above."
+                            if has_tool_results
+                            else "Your last reply was empty. Answer the user's request; "
+                            "call a tool first if you need data."
+                        )
                         self._state.messages = [
                             *self._state.messages,
-                            Message(
-                                role="user",
-                                content=(
-                                    "Please continue. Provide your analysis based on the "
-                                    "tool results above."
-                                ),
-                            ),
+                            Message(role="user", content=continuation),
                         ]
                         self._state.consecutive_errors += 1
                         yield ErrorEvent(
@@ -812,9 +828,12 @@ class Agent:
                             ),
                         ]
 
+                        turn_failed = turn_denied = 0
                         for tc in tool_calls_buffer:
+                            denied = False
                             decision = self._check_tool_permission(tc)
                             if decision.action == Action.DENY:
+                                denied = True
                                 result = ToolResult.error(f"Permission denied: {decision.reason}")
                             elif decision.action == Action.ASK:
                                 # ASK is a real gate: emit the request, then wait
@@ -823,6 +842,7 @@ class Agent:
                                 self._session_log.append(request)
                                 yield request
                                 denial = await self._await_permission(request)
+                                denied = denial is not None
                                 result = await self._run_approved_tool(
                                     tc, user_input, denial
                                 )
@@ -830,6 +850,9 @@ class Agent:
                                 result = await self._run_approved_tool(
                                     tc, user_input, None
                                 )
+                            if not result.success:
+                                turn_failed += 1
+                                turn_denied += int(denied)
                             content = self._tool_registry.render_result(result)
 
                             result_event = ToolResultEvent(
@@ -848,6 +871,10 @@ class Agent:
                         self._state.consecutive_errors = 0
                         self._recover_primary_client()
                         self._emit_turn_end(turn_start)
+                        # Per-turn outcome feeds the all-tools-failed answer guard.
+                        self._last_turn_tools = (turn_failed, turn_denied, len(tool_calls_buffer))
+                        if turn_failed < len(tool_calls_buffer):
+                            self._state.failed_tools_nudge_done = False
                         if dropped_nudge_pending:
                             self._state.messages = [
                                 *self._state.messages,
@@ -863,13 +890,76 @@ class Agent:
                         continue
 
                     # -----------------------------------------------------------
-                    # No tool calls — final response
+                    # No tool calls — final response, behind two one-shot guards
                     # -----------------------------------------------------------
                     if final_text:
                         self._state.messages = [
                             *self._state.messages,
                             Message(role="assistant", content=final_text),
                         ]
+
+                    # GUARD A: the model never called a tool although the user's
+                    # words matched registered tool triggers (runtime-derived,
+                    # never hard-coded). One nudge per session, then accept.
+                    matched_tools = self._tool_registry.skill_triggers_match(user_input)
+                    if (
+                        matched_tools
+                        and not has_tool_results
+                        and not self._state.zero_tool_nudge_done
+                    ):
+                        self._state.zero_tool_nudge_done = True
+                        self._state.messages = [
+                            *self._state.messages,
+                            Message(
+                                role="user",
+                                content=(
+                                    "你还没有调用任何工具，但用户的问题匹配到了可用工具："
+                                    f"{', '.join(sorted(matched_tools))}。"
+                                    "如果回答需要外部数据或操作，请先调用相应工具再作答；"
+                                    "如果确认不需要工具，请直接给出最终回答。"
+                                ),
+                            ),
+                        ]
+                        yield ErrorEvent(
+                            error_type="zero_tool_answer",
+                            turn=self._state.turn_number,
+                            action="nudge",
+                            detail="matched tools: " + ", ".join(sorted(matched_tools)),
+                        )
+                        self._emit_turn_end(turn_start)
+                        continue
+
+                    # GUARD B: the model answered right after a turn in which
+                    # every tool call failed. The user's own permission denies
+                    # are a legitimate reason to answer, so they do not count.
+                    failed, denied, total = self._last_turn_tools
+                    if (
+                        total
+                        and failed == total
+                        and denied < total
+                        and not self._state.failed_tools_nudge_done
+                    ):
+                        self._state.failed_tools_nudge_done = True
+                        self._state.messages = [
+                            *self._state.messages,
+                            Message(
+                                role="user",
+                                content=(
+                                    f"上一轮 {failed} 个工具调用全部失败。请二选一："
+                                    "(1) 修正参数后重试；"
+                                    "(2) 明确告知用户无法获取所需数据及原因。"
+                                    "不要在缺少数据的情况下给出结论或编造数字。"
+                                ),
+                            ),
+                        ]
+                        yield ErrorEvent(
+                            error_type="failed_tools_answer",
+                            turn=self._state.turn_number,
+                            action="nudge",
+                            detail=f"{failed} tool call(s) failed",
+                        )
+                        self._emit_turn_end(turn_start)
+                        continue
 
                     self._state.status = AgentState.IDLE
                     self._recover_primary_client()

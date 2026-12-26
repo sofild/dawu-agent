@@ -48,6 +48,10 @@ class AgentRunState:
     consecutive_errors: int = 0
     max_consecutive_errors: int = 3
 
+    # One-shot final-answer guards (see agent module docstring)
+    zero_tool_nudge_done: bool = False
+    failed_tools_nudge_done: bool = False
+
     def reset_for_new_session(self) -> None:
         """Reset state for a new session."""
         self.status = AgentState.RUNNING
@@ -58,6 +62,12 @@ class AgentRunState:
         self.pause_requested = False
         self.last_error_type = None
         self.consecutive_errors = 0
+        self.reset_answer_guards()
+
+    def reset_answer_guards(self) -> None:
+        """Re-arm the one-shot final-answer guards (new session / continuation)."""
+        self.zero_tool_nudge_done = False
+        self.failed_tools_nudge_done = False
 
     def check_expired(self) -> str | None:
         """Check if session has expired. Returns reason or None."""

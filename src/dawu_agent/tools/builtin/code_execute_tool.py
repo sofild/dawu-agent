@@ -95,7 +95,9 @@ class PythonExecuteTool(Tool):
 
         # Generate a unique script filename
         script_name = f"tmp_{uuid.uuid4().hex[:12]}.py"
-        script_path = Path(self.WORKSPACE_DIR) / script_name
+        # Absolute: the command below runs with the script's own directory as
+        # workdir, so a relative path would resolve to workspace/workspace/...
+        script_path = Path(self.WORKSPACE_DIR).resolve() / script_name
 
         # Ensure workspace directory exists
         script_path.parent.mkdir(parents=True, exist_ok=True)

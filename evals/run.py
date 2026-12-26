@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from dawu_agent.config.loader import ConfigLoader, DataSourceConfig, Settings  # noqa: E402
 from dawu_agent.core.agent import Agent  # noqa: E402
 from dawu_agent.core.events import AgentEvent, ErrorEvent, ToolUseEvent  # noqa: E402
+from dawu_agent.data.survey import DataSurveyor  # noqa: E402
 from dawu_agent.observability.telemetry import TelemetryManager  # noqa: E402
 from evals.graders import grade_all  # noqa: E402
 from evals.scenarios import EvalScenario, scenarios_for_suite  # noqa: E402
@@ -75,13 +76,67 @@ def _register_golden_fixture(settings: Settings) -> None:
     settings.data.semantic_dir = str(work / "semantic")
     settings.data.knowledge_dir = str(KNOWLEDGE_DIR)
     settings.data.results_dir = str(work / "results")
+    _seed_fixture_metrics(settings, FIXTURE_SOURCE)
+
+
+def _seed_fixture_metrics(settings: Settings, source: str) -> None:
+    """Write the semantic-layer metric definitions the golden shop is graded on.
+
+    A real deployment builds these during survey / via ``save_verified_query``;
+    the throw-away fixture dir starts empty, so ``lookup_metric`` would never
+    resolve anything without this.
+    """
+    from dawu_agent.data.semantic_store import MetricDefinition, SemanticStore
+
+    store = SemanticStore(settings.data.semantic_dir)
+    store.save_metric(
+        MetricDefinition(
+            name="gmv",
+            display_name="GMV",
+            aliases=["成交总额", "销售额"],
+            expression="SUM(orders.amount)",
+            filters=["orders.status = 'paid'"],
+            dimensions=["orders.created_at", "orders.status"],
+            source=source,
+        )
+    )
+
+
+def _survey_fixture(settings: Settings, agent: Agent) -> None:
+    """Archive the golden source (schema + confirmed FKs) like a real deployment would.
+
+    Without this the catalog is empty, ``data_plan_and_execute`` reports
+    ``blocked`` ("source not surveyed") and the analyst chain never runs.
+    """
+    subsystem = agent._data_subsystem  # noqa: SLF001 - eval harness wiring
+    if subsystem is None:
+        return
+    from evals.golden import FIXTURE_SOURCE
+
+    DataSurveyor(
+        subsystem.manager,
+        subsystem.catalog,
+        base_dir=Path(settings.data.catalog_path).parent,
+        knowledge_dir=Path(settings.data.knowledge_dir),
+    ).survey(FIXTURE_SOURCE)
+    # The fixture's FKs are real; confirm every inferred relation so the
+    # planner may JOIN (it only trusts confirmed relationships).
+    for rel in subsystem.catalog.list_relationships(source_name=FIXTURE_SOURCE):
+        if rel["status"] != "confirmed":
+            subsystem.catalog.set_relationship_status(rel["id"], "confirmed", "eval")
 
 
 async def run_scenario_once(settings: Settings, scenario: EvalScenario) -> list[AgentEvent]:
     """Run one scenario on a fresh agent and collect its event stream."""
     telemetry = TelemetryManager(settings)
+    telemetry.initialize()
     agent = Agent(settings=settings, telemetry=telemetry)
+    # Eval host: nobody is there to answer ASK prompts, so approve them. The
+    # tools' own guarantees (read-only SQL, sandboxing) still bound the run.
+    agent.set_permission_responder(lambda request: True)
     await agent.initialize()
+    if scenario.suite == "data_qa":
+        _survey_fixture(settings, agent)
     events: list[AgentEvent] = []
     try:
         async for event in agent.run_stream(scenario.user_input):

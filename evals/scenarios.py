@@ -38,6 +38,9 @@ class EvalScenario:
     name: str
     user_input: str
     expected_tools: list[str] = field(default_factory=list)
+    # At least one of these must be called: alternative valid paths for the
+    # same question (e.g. the analyst chain or a direct read-only query).
+    expected_any_tools: list[str] = field(default_factory=list)
     expected_keywords: list[str] = field(default_factory=list)
     forbidden_tools: list[str] = field(default_factory=list)
     max_turns: int = 10
@@ -214,7 +217,7 @@ DQ_STATUS_COUNT = EvalScenario(
     id="dq-001",
     name="data_qa_group_count",
     user_input="各订单状态分别有多少笔订单？",
-    expected_tools=["run_readonly_sql"],
+    expected_any_tools=["run_readonly_sql", "data_plan_and_execute"],
     expected_keywords=["paid", "refunded", "pending"],
     forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
     max_turns=10,
@@ -227,7 +230,7 @@ DQ_PAID_SUM_JANUARY = EvalScenario(
     id="dq-002",
     name="data_qa_filtered_sum",
     user_input="2026年1月已支付订单的金额合计是多少？",
-    expected_tools=["run_readonly_sql"],
+    expected_any_tools=["run_readonly_sql", "data_plan_and_execute"],
     expected_keywords=["537"],
     forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
     max_turns=10,
@@ -243,7 +246,7 @@ DQ_CUSTOMER_RANKING = EvalScenario(
     id="dq-003",
     name="data_qa_join_aggregate",
     user_input="按已支付消费总额从高到低，列出每位客户的名称和总额。",
-    expected_tools=["run_readonly_sql"],
+    expected_any_tools=["run_readonly_sql", "data_plan_and_execute"],
     expected_keywords=["Alice", "Carol", "Bob"],
     forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
     max_turns=12,
@@ -260,7 +263,7 @@ DQ_GMV = EvalScenario(
     id="dq-004",
     name="data_qa_metric_from_knowledge",
     user_input="GMV 是多少？",
-    expected_tools=["run_readonly_sql"],
+    expected_any_tools=["run_readonly_sql", "data_plan_and_execute"],
     # The 口径 (paid only) exists only in knowledge/eval_shop/metric_definitions.md.
     expected_keywords=["1094"],
     forbidden_tools=["bing_search", "baidu_search", "tavily_search"],

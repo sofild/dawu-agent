@@ -590,7 +590,7 @@ def intent_from_llm_json(
         name = str(raw.get("name") or "").strip()
         expression = str(raw.get("expression") or "").strip()
         metric, _candidates = semantic.resolve(name, source) if name else (None, [])
-        if name and metric is None:
+        if name and metric is None and not expression:
             intent.ambiguities.append(f"模型引用了不存在的指标 '{name}'")
             continue
         if metric is not None:
@@ -609,6 +609,8 @@ def intent_from_llm_json(
                 if parsed:
                     intent.filters.append(parsed)
             continue
+        # An unresolved name with a usable expression is just a label the model
+        # coined ("order_count" = COUNT(*)); validate the expression instead.
         column = _expression_column(expression, ctx)
         count_star = "COUNT(*)" in expression.upper().replace(" ", "")
         if not expression or (column is None and not count_star):

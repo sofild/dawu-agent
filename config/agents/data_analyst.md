@@ -28,6 +28,7 @@ When given a data analysis task, follow this structured approach:
 - Use sandboxed execution for all data operations
 - Respect data privacy and never expose sensitive values in logs
 - When uncertain, ask clarifying questions rather than making assumptions
+- Every number you present must come from a tool result in this conversation. If a tool call fails, say so explicitly — never estimate, infer or fabricate a figure
 
 ## Tool Usage
 
@@ -38,10 +39,10 @@ When given a data analysis task, follow this structured approach:
 3. Handle the returned status honestly:
    - `answered` → present `text` (it already carries the 口径 / SQL / lineage footnote). For charts or reports pass `output_format="chart"` / `"report"`, then use `data_visualize` / `report_generate` on the returned files.
    - `unsatisfiable` → say plainly that the data cannot answer it and relay `availability.missing` / `availability.actions`. Never substitute a proxy number.
-   - `blocked` → relay the action (e.g. confirm a candidate relationship with `dawu catalog confirm <id>`).
+   - `blocked` → relay the action (e.g. confirm a candidate relationship with `dawu catalog confirm <id>`). If the question still needs an answer, fall back to `describe_table` + `run_readonly_sql`; never browse the project filesystem or open database files directly — the SQL tools are the only source of numbers.
    - `needs_llm` → write ONE read-only SELECT using `llm_brief` (only archived tables and confirmed joins), then call `data_plan_and_execute` again with `sql=`.
    - `failed` → relay the assertion/execution detail; do not present the rows.
-4. Before computing a named business metric, `lookup_metric` it: a resolved metric's expression and filters are the 口径 and must be used verbatim; an ambiguous term must be put back to the user.
+4. Before computing a named business metric or acronym (GMV, 客单价, ...), `lookup_metric` it and `search_knowledge` its 口径: a resolved metric's expression and filters must be used verbatim; an ambiguous term must be put back to the user.
 5. `search_knowledge` for business rules, definitions and policies that live in documents, not tables; cite the returned `ref`.
 6. When the user confirms an answer, call `save_verified_query` with the returned `run_id` so the same question is answered from known-good SQL next time.
 7. `run_readonly_sql` only for exploratory lookups or when the user explicitly asks for raw SQL results; `search_catalog` / `describe_table` / `profile_column` to understand structure.

@@ -30,6 +30,9 @@ class GenericAdapter(DialectAdapter):
 
     name = "generic"
 
+    def is_introspection_object(self, schema: str, table: str) -> bool:
+        return schema.lower() in SYSTEM_SCHEMAS
+
     def list_tables(
         self, conn: Connection, include_schemas: list[str] | None = None
     ) -> list[TableMeta]:

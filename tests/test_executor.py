@@ -109,6 +109,16 @@ class TestCatalogIntegration:
         assert not result.ok
         assert "not found" in result.error
 
+    def test_surveyed_source_allows_introspection_objects(self, stack):
+        # sqlite_master is never archived by the survey but is a legal SELECT
+        # target on a surveyed source (the model uses it to discover tables).
+        _manager, catalog, executor = stack
+        source_id = catalog.ensure_source("shop")
+        catalog.upsert_table(source_id, "", "orders")
+        result = executor.execute("shop", "SELECT name FROM sqlite_master WHERE type = 'table'")
+        assert result.ok
+        assert {"orders", "customers"} <= {row["name"] for row in result.rows}
+
     def test_run_ledger_records_success_and_error(self, stack):
         _manager, catalog, executor = stack
         executor.execute("shop", "SELECT 1")

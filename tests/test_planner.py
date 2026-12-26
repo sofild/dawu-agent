@@ -106,6 +106,14 @@ class TestLLMIntent:
         joined = " ".join(intent.ambiguities)
         assert "nope" in joined and "orders.gross" in joined and "orders.channel" in joined
 
+    def test_unresolved_metric_name_with_expression_is_validated_not_rejected(self, shop):
+        # "order_count" is not a registered metric, but COUNT(*) is a valid
+        # expression: it is a coined label, not a hallucinated definition.
+        data = {"metrics": [{"term": "订单数", "name": "order_count", "expression": "COUNT(*)"}]}
+        intent = intent_from_llm_json(data, "各状态订单数", SOURCE, shop.ctx, shop.semantic)
+        assert intent.ambiguities == []
+        assert intent.metrics[0].expression == "COUNT(*)" and intent.metrics[0].resolved
+
     def test_llm_parser_falls_back_to_rules_on_bad_json(self, shop):
         class Client:
             async def chat(self, messages):

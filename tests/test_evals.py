@@ -4,7 +4,12 @@ import json
 
 from dawu_agent.core.events import FinalResponseEvent, ToolUseEvent
 from evals import run as run_mod
-from evals.graders import check_golden, grade_all, grade_execution_accuracy
+from evals.graders import (
+    check_golden,
+    grade_all,
+    grade_execution_accuracy,
+    grade_tool_selection,
+)
 from evals.scenarios import ALL_SCENARIOS, SCENARIOS_BY_ID, scenarios_for_suite
 
 
@@ -53,6 +58,27 @@ class TestDataQaGoldenSet:
         result = grade_execution_accuracy(scenario, self._events(wrong))
         assert result["passed"] is False and result["score"] == 0.5
 
+    def test_richer_result_with_gold_columns_passes_via_projection(self):
+        scenario = SCENARIOS_BY_ID["dq-002"]
+        richer = (
+            "SELECT COUNT(*) AS orders, SUM(amount) AS total, AVG(amount) AS avg_amount "
+            "FROM orders WHERE status = 'paid' "
+            "AND created_at >= '2026-01-01' AND created_at < '2026-02-01'"
+        )
+        result = grade_execution_accuracy(scenario, self._events(richer))
+        assert result["passed"] and result["score"] == 1.0
+        assert "projection" in result["detail"] or "columns" in result["detail"]
+
+    def test_richer_result_with_wrong_gold_column_still_fails(self):
+        scenario = SCENARIOS_BY_ID["dq-002"]
+        wrong = (
+            "SELECT COUNT(*) AS orders "
+            "FROM orders WHERE status = 'paid' "
+            "AND created_at >= '2026-01-01' AND created_at < '2026-02-01'"
+        )
+        result = grade_execution_accuracy(scenario, self._events(wrong))
+        assert result["passed"] is False and result["score"] == 0.5
+
     def test_no_sql_scores_zero(self):
         result = grade_execution_accuracy(SCENARIOS_BY_ID["dq-001"], [FinalResponseEvent("5")])
         assert result["passed"] is False and result["score"] == 0.0
@@ -78,6 +104,25 @@ class TestDataQaGoldenSet:
         assert "data_catalog" not in settings.data.catalog_path
         assert settings.data.knowledge_dir.endswith("knowledge")
         assert "data_qa" in run_mod.SUITES
+
+
+class TestToolSelectionAlternatives:
+    def _events(self, *names: str) -> list:
+        return [
+            ToolUseEvent(tool_name=name, tool_input={}, tool_use_id=f"t{i}")
+            for i, name in enumerate(names)
+        ]
+
+    def test_either_path_passes(self):
+        scenario = SCENARIOS_BY_ID["dq-001"]
+        assert grade_tool_selection(scenario, self._events("data_plan_and_execute"))["passed"]
+        assert grade_tool_selection(scenario, self._events("run_readonly_sql"))["passed"]
+
+    def test_neither_path_fails(self):
+        scenario = SCENARIOS_BY_ID["dq-001"]
+        result = grade_tool_selection(scenario, self._events("list_sources"))
+        assert not result["passed"]
+        assert "none of the expected alternative tools" in result["detail"]
 
 
 def _report(suite: str, pass_rate: float, avg_score: float) -> dict:
