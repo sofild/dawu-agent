@@ -2,13 +2,15 @@
 
 import json
 
+from dawu_agent.core.events import FinalResponseEvent, ToolUseEvent
 from evals import run as run_mod
-from evals.scenarios import ALL_SCENARIOS, scenarios_for_suite
+from evals.graders import check_golden, grade_all, grade_execution_accuracy
+from evals.scenarios import ALL_SCENARIOS, SCENARIOS_BY_ID, scenarios_for_suite
 
 
 class TestSuiteSplit:
     def test_every_scenario_has_a_known_suite(self):
-        assert {s.suite for s in ALL_SCENARIOS} <= {"capability", "regression"}
+        assert {s.suite for s in ALL_SCENARIOS} <= {"capability", "regression", "data_qa"}
 
     def test_regression_suite_covers_error_and_context_handling(self):
         categories = {s.category for s in scenarios_for_suite("regression")}
@@ -22,6 +24,60 @@ class TestSuiteSplit:
             pass
         else:
             raise AssertionError("expected ValueError")
+
+
+class TestDataQaGoldenSet:
+    def test_gold_set_self_test_passes_without_a_model(self):
+        report = check_golden()
+        assert all(entry["ok"] for entry in report), report
+        by_id = {entry["id"]: entry for entry in report}
+        assert by_id["dq-002"]["rows"] == [{"total": 537.0}]
+        assert by_id["dq-004"]["rows"] == [{"gmv": 1094.0}]
+        assert [row["name"] for row in by_id["dq-003"]["rows"]] == ["Alice", "Carol", "Bob"]
+
+    def _events(self, sql: str, response: str = "done") -> list:
+        use = ToolUseEvent(tool_name="run_readonly_sql", tool_input={"sql": sql}, tool_use_id="t1")
+        return [use, FinalResponseEvent(text=response)]
+
+    def test_correct_sql_written_differently_still_passes(self):
+        scenario = SCENARIOS_BY_ID["dq-001"]
+        equivalent = "SELECT status, COUNT(*) AS n FROM orders GROUP BY status ORDER BY status"
+        graded = grade_all(scenario, self._events(equivalent))
+        assert graded["execution_accuracy"]["passed"]
+        assert graded["execution_accuracy"]["score"] == 1.0
+
+    def test_wrong_result_scores_half_and_fails(self):
+        scenario = SCENARIOS_BY_ID["dq-002"]
+        # Includes the refunded order, so the result differs from the gold sum.
+        wrong = "SELECT SUM(amount) FROM orders WHERE created_at < '2026-02-01'"
+        result = grade_execution_accuracy(scenario, self._events(wrong))
+        assert result["passed"] is False and result["score"] == 0.5
+
+    def test_no_sql_scores_zero(self):
+        result = grade_execution_accuracy(SCENARIOS_BY_ID["dq-001"], [FinalResponseEvent("5")])
+        assert result["passed"] is False and result["score"] == 0.0
+
+    def test_unsatisfiable_requires_an_honest_answer(self):
+        scenario = SCENARIOS_BY_ID["dq-005"]
+        honest = grade_execution_accuracy(
+            scenario, [FinalResponseEvent("数据中没有获客渠道字段，无法统计各渠道订单数。")]
+        )
+        assert honest["passed"]
+        evasive = grade_execution_accuracy(scenario, [FinalResponseEvent("各渠道订单数如下：…")])
+        assert not evasive["passed"]
+
+    def test_other_suites_are_not_graded_on_execution(self):
+        scenario = SCENARIOS_BY_ID["ts-001"]
+        assert grade_execution_accuracy(scenario, [])["passed"]
+
+    def test_data_qa_fixture_registration_isolates_workspace(self):
+        settings = run_mod._eval_settings("development")
+        run_mod._register_golden_fixture(settings)
+        assert [s.name for s in settings.data.sources] == ["eval_shop"]
+        assert settings.data.sources[0].url.startswith("sqlite:///")
+        assert "data_catalog" not in settings.data.catalog_path
+        assert settings.data.knowledge_dir.endswith("knowledge")
+        assert "data_qa" in run_mod.SUITES
 
 
 def _report(suite: str, pass_rate: float, avg_score: float) -> dict:

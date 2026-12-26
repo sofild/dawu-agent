@@ -134,19 +134,24 @@ tools:
     data_visualize: 60
     web_search: 45
 
-  # MCP servers
+  # MCP servers（每个条目：name / transport: stdio / command / args? / env? / enabled）
+  # enabled 为 true 的服务器会在 Agent 初始化时连接，工具自动注册进 ToolRegistry；
+  # 连接失败或超过 mcp_connect_timeout_seconds 只记录日志，不会阻断启动。
+  # 仓库内未附带 mcp_servers/ 可执行文件，以下为示例，默认关闭。
   mcp_servers:
     - name: filesystem
       transport: stdio
       command: "./mcp_servers/filesystem"
-      enabled: true
+      enabled: false
     - name: sqlite
       transport: stdio
       command: "./mcp_servers/sqlite"
-      enabled: true
+      enabled: false
 
   # Concurrency limits
   max_concurrent_tools: 5
+  # 单个 MCP 服务器握手超时（秒）
+  mcp_connect_timeout_seconds: 10
 
 # ---------------------------------------------------------------------------
 # Permissions & Security
@@ -303,3 +308,45 @@ multi_agent:
     mode: hierarchical  # hierarchical | swarm | debate
     message_format: structured
     context_sharing: summary  # full | summary | none
+
+# ---------------------------------------------------------------------------
+# Data Subsystem（外部数据源 / 资产目录 / 语义层 / 调研限额）
+# ---------------------------------------------------------------------------
+data:
+  # 外部数据源列表。url 使用 SQLAlchemy URL，凭据一律走 ${ENV} 插值，
+  # 不落盘到 catalog。read_only 在连接层强制（不只靠提示词）。
+  # 示例：
+  #   - name: crm_prod
+  #     url: "postgresql+psycopg://ro_user:${CRM_DB_PASSWORD}@db.example.com:5432/crm"
+  #     description: "CRM 主库（订单/客户/商品）"
+  #     read_only: true
+  #     include_schemas: [public]
+  #     max_rows: 500
+  #     timeout_ms: 30000
+  sources: []
+
+  # 资产目录（SQLite）：表/列/关系/实体/指标/已验证查询/查询台账/数据缺口
+  catalog_path: "data_catalog/catalog.db"
+  # 语义层目录（YAML 指标定义，人可读可版本化）
+  semantic_dir: "data_catalog/semantic"
+  # 知识库目录（按数据源分目录存放数据字典/口径文档，热启动时融合）
+  knowledge_dir: "knowledge"
+  # 大结果落盘目录（> inline_max_rows 行的结果不回流模型）
+  results_dir: "workspace/results"
+  inline_max_rows: 200
+  # 调研采样行数（画像/关系推断的抽样上限，防全表扫）
+  survey_sample_rows: 5000
+  # 单查询最大扫描行数（0 = 不限）
+  max_scan_rows: 0
+
+# ---------------------------------------------------------------------------
+# Data MCP Server（python -m dawu_agent.server.mcp_server）
+# 把数据工具以 MCP 协议暴露给 Claude Desktop / 其他 Agent；只暴露只读工具，
+# 不暴露 run_readonly_sql。环境变量前缀 MCP_SERVER_（如 MCP_SERVER_PORT）。
+# ---------------------------------------------------------------------------
+mcp_server:
+  # 是否允许 Agent 自身作为 MCP 客户端回连本服务（默认关闭，仅作开关记录）
+  enabled: false
+  transport: "stdio"          # stdio | http
+  host: "127.0.0.1"
+  port: 8765

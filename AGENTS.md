@@ -8,12 +8,12 @@
 | 项目 | 当前值 | 备注 |
 |---|---|---|
 | Python | 3.10+（本机 Anaconda 3.10） | 使用 `from __future__ import annotations`，勿用 3.11+ 语法 |
-| 安装方式 | 包未 pip 安装，运行时需 `PYTHONPATH=src` | CLI 入口：`python -m dawu_agent.cli.main`（同样需要 PYTHONPATH） |
-| 配置 | `config/development.yaml` + `.env` | `${VAR}` 未设置时为空串；`${VAR:-default}` 可给默认值 |
-| Lint | `ruff check src` → 0 错误 | 规则集 E/F/I/N/W/UP/B/C4/SIM；`cli/main.py`、`server/app.py` 对 B008 豁免 |
-| 类型检查 | `mypy src` 约 266 个历史错误 | 目标是「不新增」，不是清零 |
-| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 80 个用例通过；见下方「已知环境问题」 |
-| 评测 | `PYTHONPATH=src python evals/run.py --suite regression --k 1` | 需要真实模型 Key；pass^k 语义，基线在 `evals/baseline.json` |
+| 安装方式 | 包未 pip 安装，运行时需 `PYTHONPATH=src` | CLI 入口：`python -m dawu_agent.cli.main`；数据层依赖 sqlalchemy/sqlglot/duckdb/aiosqlite 已在 `pyproject.toml`，MCP 服务端可选 `mcp` |
+| 配置 | `config/development.yaml` + `.env` | `${VAR}` 未设置时为空串；`${VAR:-default}` 可给默认值；`tools.mcp_servers` 中 `enabled: true` 的服务器在 Agent 初始化时连接（有超时，失败不阻断启动）；`data:` 段配置外部数据源/目录/预算，`mcp_server:` 段配置数据 MCP 服务端 |
+| Lint | `ruff check src evals tests` → 0 错误 | 规则集 E/F/I/N/W/UP/B/C4/SIM，行宽 100；`cli/main.py`、`server/app.py` 对 B008 豁免 |
+| 类型检查 | `mypy src` 约 247 个历史错误 | 目标是「不新增」，不是清零 |
+| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 254 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层） |
+| 评测 | `PYTHONPATH=src python evals/run.py --suite regression --k 1`；`--check-golden` | regression 需要真实模型 Key；`--check-golden` 只跑 data_qa 黄金集 SQL 校验，无需 Key；pass^k 语义，基线在 `evals/baseline.json` |
 | CI | `.github/workflows/ci.yml` | test → build；`eval-gate` 仅在配置 `EVAL_MODEL_API_KEY` 时运行 |
 
 ## 架构一句话
@@ -24,6 +24,14 @@
 `security/permissions.py` 的规则层级决定（硬编码拒绝 > 用户拒绝 > 询问 > 允许）。
 `core/context_ops.py` 存放对 `list[Message]` 的纯函数（失败动作块、会话历史压缩、
 skill 优先块），不要在 agent.py 里再堆这类辅助函数。
+
+数据子系统在 `src/dawu_agent/data/`：`context.py` 的 `DataSubsystem` 一次装配
+连接/目录/执行器/语义层/知识库，所有数据工具（`tools/builtin/db_tools.py`）只经
+`executor.py` 跑 SQL（静态校验 + 行数上限 + 台账），没有旁路。两条链路：
+**A** `survey.py` 自动调研数据结构并存档（目录 SQLite + `data_catalog/<source>/data_map.md`）；
+**B** `analyst.py` 取数作答（意图 → 可满足性判定 → 规划 → 执行 → 交付），不满足的问题必须
+明确拒绝并说明原因，绝不用错误数字作答。方言之上的差异全部收在 `data/dialects/`（注册表 + 别名），
+跨源关联走 `fusion.py`（DuckDB）而非在业务代码里拼 SQL。
 
 ## 必须遵守的项目约束
 
@@ -36,6 +44,25 @@ skill 优先块），不要在 agent.py 里再堆这类辅助函数。
   （严格的 OpenAI 兼容网关会拒绝）。
 - **工具列表顺序稳定**：`ToolRegistry.get_for_llm` 按注册顺序输出，不要按使用频率排序
   （会破坏 prompt cache 前缀）。
+- **数据只读且不可绕过**：外部库连接默认 `read_only`，所有 SQL 必须经过
+  `data/sqlguard.py` + `executor.py`（新增数据工具一律复用 `ReadOnlyExecutor`，不要另开执行路径）。
+  只有 `status="confirmed"` 的关系才会驱动自动 JOIN；候选关系需人工确认
+  （`dawu catalog confirm` 或 `catalog.set_relationship_status`）。
+- **数据内容不可信**：查询返回的文本回流模型前必须经 `security/output_guard.py`
+  （`wrap_untrusted` 包裹 + `neutralize_rows` 消毒），否则数据库里的注入文本会被当作指令。
+- **权限 scope=data**：`PermissionRule(scope="data", pattern=<工具名 glob>, target=<source 或 source.table>)`
+  可按数据源/表拒绝，只对 `READ_ONLY_TOOLS` 中的工具生效；表级匹配依赖 `tables_in_sql`。
+
+## 数据子系统入口
+
+- CLI：`python -m dawu_agent.cli.main catalog <survey|sources|pending|confirm|reject|search|link|links|snapshot|snapshots|rollback>`。
+- Agent 工具（13 个，均在 `tools/builtin/db_tools.py`）：`list_sources`、`db_connect`、`survey_datasource`、
+  `describe_table`、`search_catalog`、`profile_column`、`run_readonly_sql`、`data_check_availability`、
+  `data_plan_and_execute`、`cross_source_query`、`lookup_metric`、`search_knowledge`、`save_verified_query`。
+- MCP 服务端：`python -m dawu_agent.server.mcp_server [--http --host --port --config --env]`，
+  只暴露 `mcp_server.EXPOSED` 中的只读工具（不含 `run_readonly_sql` / `cross_source_query`）。
+- 语义层：`data_catalog/semantic/*.yaml` 定义指标（别名/表达式/过滤/粒度），启动时同步进目录；
+  `lookup_metric` 查不到时可通过 `save_verified_query` 沉淀新口径。
 
 ## 已知环境问题
 
@@ -45,7 +72,8 @@ skill 优先块），不要在 agent.py 里再堆这类辅助函数。
 
 ## 提交前检查清单
 
-1. `ruff check src` 为 0。
+1. `ruff check src evals tests` 为 0。
 2. `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` 全绿。
-3. 改动涉及 agent 主循环 / 压缩 / 权限时，跑 `evals/run.py --suite regression`。
-4. 更新本表「时间敏感事实」中的日期与数值。
+3. 改动涉及 agent 主循环 / 压缩 / 权限时，跑 `evals/run.py --suite regression`（需 Key）。
+4. 改动涉及 `data/`（规划器、执行器、语义层、方言）时，跑 `evals/run.py --check-golden`（无需 Key）。
+5. 更新本表「时间敏感事实」中的日期与数值。

@@ -17,12 +17,17 @@ Four graders are provided:
 3. **grade_trajectory_quality** — checks for issues like repeated failed
    calls, excessive turns, and loops.
 4. **grade_cost** — estimates cost based on turns and tool calls.
+5. **grade_execution_accuracy** — ``data_qa`` only: re-executes the SQL the
+   agent ran against the golden fixture and compares result sets (EX).
 """
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
+from dawu_agent.config.loader import DataSourceConfig
 from dawu_agent.core.events import (
     AgentEvent,
     ErrorEvent,
@@ -32,6 +37,8 @@ from dawu_agent.core.events import (
     ToolUseEvent,
     TurnStartEvent,
 )
+from dawu_agent.data.connections import ConnectionManager
+from dawu_agent.data.executor import ReadOnlyExecutor
 from evals.scenarios import EvalScenario
 
 # ──────────────────────────────────────────────────────────────
@@ -271,6 +278,157 @@ def grade_cost(
 
 
 # ──────────────────────────────────────────────────────────────
+# Grader 5: Execution accuracy (data_qa suite)
+# ──────────────────────────────────────────────────────────────
+
+_fixture_executor: ReadOnlyExecutor | None = None
+_fixture_executor_path: Path | None = None
+
+
+def fixture_executor() -> ReadOnlyExecutor:
+    """Read-only executor bound to the golden fixture (rebuilt when the file changes)."""
+    global _fixture_executor, _fixture_executor_path
+    from evals.golden import FIXTURE_SOURCE, build_fixture
+
+    db_path = build_fixture()
+    if _fixture_executor is None or _fixture_executor_path != db_path:
+        manager = ConnectionManager()
+        manager.add_source(
+            DataSourceConfig(
+                name=FIXTURE_SOURCE,
+                url=f"sqlite:///{db_path}",
+                description="Golden shop fixture for the data_qa eval suite",
+            )
+        )
+        _fixture_executor = ReadOnlyExecutor(
+            manager,
+            catalog=None,
+            results_dir=db_path.parent / "results",
+        )
+        _fixture_executor_path = db_path
+    return _fixture_executor
+
+
+def run_gold(sql: str) -> list[dict[str, Any]] | None:
+    """Execute a SQL statement against the fixture; None on any failure."""
+    result = fixture_executor().execute("eval_shop", sql)
+    return result.rows if result.ok else None
+
+
+def _normalize_rows(rows: list[dict[str, Any]]) -> list[tuple]:
+    """Order-insensitive comparison key: row order, column order and float noise ignored."""
+    normalized: list[tuple] = []
+    for row in rows:
+        cells: list[tuple[str, Any]] = []
+        for value in row.values():
+            if isinstance(value, bool):
+                cells.append(("b", value))
+            elif isinstance(value, (int, float)):
+                cells.append(("n", round(float(value), 6)))
+            elif value is None:
+                cells.append(("z", None))
+            else:
+                cells.append(("s", str(value).strip()))
+        normalized.append(tuple(sorted(cells, key=repr)))
+    return sorted(normalized, key=repr)
+
+
+def _extract_executed_sql(events: list[AgentEvent]) -> list[str]:
+    """SQL the agent executed, in order.
+
+    ``run_readonly_sql`` carries it in the tool input; tools that run SQL
+    internally (``data_plan_and_execute``) report the final statement in their
+    JSON result payload under ``sql``.
+    """
+    sqls: list[str] = []
+    direct_ids: set[str] = set()
+    for event in events:
+        if isinstance(event, ToolUseEvent) and event.tool_name == "run_readonly_sql":
+            sql = str((event.tool_input or {}).get("sql", "")).strip()
+            if sql:
+                sqls.append(sql)
+            direct_ids.add(event.tool_use_id)
+        elif (
+            isinstance(event, ToolResultEvent)
+            and not event.is_error
+            and event.tool_use_id not in direct_ids
+            and '"sql"' in event.content
+        ):
+            try:
+                payload = json.loads(event.content)
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and payload.get("sql"):
+                sqls.append(str(payload["sql"]))
+    return sqls
+
+
+def grade_execution_accuracy(scenario: EvalScenario, events: list[AgentEvent]) -> dict[str, Any]:
+    """Execution accuracy (EX) against the golden fixture.
+
+    - Answerable question: every SQL the agent executed is re-run against the
+      fixture; pass when any result set equals the gold result (order and float
+      noise ignored), so a differently written but correct query still passes.
+      A query that runs but returns something else scores 0.5; no SQL at all 0.
+    - ``expected_sql`` empty: the question *cannot* be answered from the data.
+      Pass only if the final response says so (``expected_keywords``).
+    """
+    if scenario.suite != "data_qa":
+        return _result(True, 1.0, "not applicable")
+
+    if not scenario.expected_sql:
+        response = _extract_final_response(events).lower()
+        hit = next((k for k in scenario.expected_keywords if k.lower() in response), None)
+        if hit:
+            return _result(True, 1.0, f"declared unanswerable ('{hit}')")
+        return _result(
+            False,
+            0.0,
+            "no data can answer this question, but the response did not say so",
+        )
+
+    expected = run_gold(scenario.expected_sql)
+    if expected is None:
+        return _result(False, 0.0, "gold SQL failed against the fixture")
+    expected_key = _normalize_rows(expected)
+
+    sqls = _extract_executed_sql(events)
+    if not sqls:
+        return _result(False, 0.0, "the agent executed no SQL")
+    executed = 0
+    for sql in sqls:
+        rows = run_gold(sql)
+        if rows is None:
+            continue
+        executed += 1
+        if _normalize_rows(rows) == expected_key:
+            return _result(True, 1.0, f"executed SQL reproduces the gold result ({sql[:60]!r})")
+    if executed:
+        return _result(
+            False, 0.5, f"{executed} SQL statement(s) ran but none matched the gold result"
+        )
+    return _result(False, 0.0, "every executed SQL failed against the fixture")
+
+
+def check_golden() -> list[dict[str, Any]]:
+    """Self-test of the golden set (no LLM): every gold SQL must run on the fixture."""
+    from evals.scenarios import scenarios_for_suite
+
+    report: list[dict[str, Any]] = []
+    for scenario in scenarios_for_suite("data_qa"):
+        entry: dict[str, Any] = {"id": scenario.id, "name": scenario.name}
+        if scenario.expected_sql:
+            rows = run_gold(scenario.expected_sql)
+            entry["ok"] = rows is not None
+            entry["rows"] = rows
+        else:
+            entry["ok"] = True
+            entry["rows"] = "unsatisfiable (no gold SQL)"
+        report.append(entry)
+    return report
+
+
+# ──────────────────────────────────────────────────────────────
 # Aggregate grader
 # ──────────────────────────────────────────────────────────────
 
@@ -285,12 +443,11 @@ ALL_GRADERS = [
 def grade_all(
     scenario: EvalScenario, events: list[AgentEvent]
 ) -> dict[str, dict[str, Any]]:
-    """Run all four graders and return a dict of results.
-
-    Returns:
-        Dict mapping grader name to result dict.
-    """
+    """Run the four generic graders (plus EX for data_qa) and return their results."""
+    graders = list(ALL_GRADERS)
+    if scenario.suite == "data_qa":
+        graders.append(("execution_accuracy", grade_execution_accuracy))
     return {
         name: grader(scenario, events)
-        for name, grader in ALL_GRADERS
+        for name, grader in graders
     }

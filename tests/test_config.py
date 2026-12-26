@@ -40,3 +40,109 @@ class TestConfigLoader:
         loader = ConfigLoader()
         assert loader._interpolate_env_vars("${DAWU_DEFINITELY_UNSET_VAR}") == ""
         assert loader._interpolate_env_vars("${DAWU_DEFINITELY_UNSET_VAR:-fallback}") == "fallback"
+
+
+class TestToolsConfig:
+    """Regression: the YAML `tools:` block used to be silently dropped."""
+
+    def test_tools_section_reaches_settings(self):
+        settings = ConfigLoader().load(env="development")
+        assert settings.tools.max_concurrent_tools == 5
+        assert settings.tools.mcp_connect_timeout_seconds == 10.0
+        assert [s["name"] for s in settings.tools.mcp_servers] == ["filesystem", "sqlite"]
+        # Sample servers in the repo have no binaries and must be off by default.
+        assert all(s.get("enabled") is False for s in settings.tools.mcp_servers)
+
+    def test_defaults_without_yaml(self):
+        from dawu_agent.config.loader import ToolsConfig
+
+        tools = ToolsConfig()
+        assert tools.max_concurrent_tools == 5
+        assert tools.mcp_servers == []
+
+    @pytest.fixture
+    def agent(self):
+        from dawu_agent.config.loader import Settings
+        from dawu_agent.core.agent import Agent
+        from dawu_agent.observability.telemetry import TelemetryManager
+
+        telemetry = TelemetryManager(Settings())
+        telemetry.initialize()
+        return Agent(settings=Settings(), telemetry=telemetry)
+
+    def test_registry_uses_configured_concurrency(self):
+        from dawu_agent.config.loader import Settings, ToolsConfig
+        from dawu_agent.core.agent import Agent
+        from dawu_agent.observability.telemetry import TelemetryManager
+
+        settings = Settings(tools=ToolsConfig(max_concurrent_tools=3))
+        agent = Agent(settings=settings, telemetry=TelemetryManager(settings))
+        assert agent._tool_registry._max_concurrent == 3
+
+    def test_connect_skips_disabled_and_isolates_failures(self, agent, monkeypatch):
+        import asyncio
+
+        from dawu_agent.core import agent as agent_module
+        from dawu_agent.tools.base import Tool, ToolResult
+
+        class FakeAdapter:
+            instances: list["FakeAdapter"] = []
+
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.disconnected = False
+                FakeAdapter.instances.append(self)
+
+            async def connect(self):
+                if self.cfg["name"] == "broken":
+                    raise RuntimeError("boom")
+                if self.cfg["name"] == "slow":
+                    await asyncio.sleep(10)
+
+            async def disconnect(self):
+                self.disconnected = True
+
+            def wrap_tools(self):
+                return [_Echo("mcp_echo")]
+
+        class _Echo(Tool):
+            def __init__(self, name):
+                self._name = name
+
+            @property
+            def name(self):
+                return self._name
+
+            @property
+            def description(self):
+                return ""
+
+            @property
+            def input_schema(self):
+                return {"type": "object", "properties": {}}
+
+            async def execute(self, arguments):
+                return ToolResult.ok("ok")
+
+        FakeAdapter.instances = []
+        monkeypatch.setattr(agent_module, "MCPAdapter", FakeAdapter)
+        agent.settings.tools.mcp_servers = [
+            {"name": "off", "enabled": False},
+            {"name": "broken"},
+            {"name": "slow"},
+            {"name": "good"},
+        ]
+        agent.settings.tools.mcp_connect_timeout_seconds = 0.05
+
+        asyncio.run(agent._connect_mcp_servers())
+
+        touched = [a.cfg["name"] for a in FakeAdapter.instances]
+        assert touched == ["broken", "slow", "good"]  # disabled is never constructed
+        assert [a.cfg["name"] for a in agent._mcp_adapters] == ["good"]
+        assert agent._tool_registry.get("mcp_echo") is not None
+        # Failed and timed-out handshakes release whatever they opened.
+        assert all(a.disconnected for a in FakeAdapter.instances if a.cfg["name"] != "good")
+
+        asyncio.run(agent._disconnect_mcp_servers())
+        assert agent._mcp_adapters == []
+        assert all(a.disconnected for a in FakeAdapter.instances)

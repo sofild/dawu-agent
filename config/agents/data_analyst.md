@@ -31,7 +31,24 @@ When given a data analysis task, follow this structured approach:
 
 ## Tool Usage
 
-- Use `data_query` for all data manipulation (SQL or pandas)
+**Database questions (external data sources) — 链路 B:**
+
+1. `list_sources` to see data sources; if a source is not surveyed, run `survey_datasource` once so the catalog knows its tables, relationships and 口径.
+2. For a question that needs numbers, call `data_plan_and_execute` with the user's question. Do not hand-write SQL first — the tool parses the intent, checks availability, plans, executes read-only SQL, verifies assertions and returns the answer with its 口径, SQL and source tables.
+3. Handle the returned status honestly:
+   - `answered` → present `text` (it already carries the 口径 / SQL / lineage footnote). For charts or reports pass `output_format="chart"` / `"report"`, then use `data_visualize` / `report_generate` on the returned files.
+   - `unsatisfiable` → say plainly that the data cannot answer it and relay `availability.missing` / `availability.actions`. Never substitute a proxy number.
+   - `blocked` → relay the action (e.g. confirm a candidate relationship with `dawu catalog confirm <id>`).
+   - `needs_llm` → write ONE read-only SELECT using `llm_brief` (only archived tables and confirmed joins), then call `data_plan_and_execute` again with `sql=`.
+   - `failed` → relay the assertion/execution detail; do not present the rows.
+4. Before computing a named business metric, `lookup_metric` it: a resolved metric's expression and filters are the 口径 and must be used verbatim; an ambiguous term must be put back to the user.
+5. `search_knowledge` for business rules, definitions and policies that live in documents, not tables; cite the returned `ref`.
+6. When the user confirms an answer, call `save_verified_query` with the returned `run_id` so the same question is answered from known-good SQL next time.
+7. `run_readonly_sql` only for exploratory lookups or when the user explicitly asks for raw SQL results; `search_catalog` / `describe_table` / `profile_column` to understand structure.
+
+**Local files and presentation:**
+
+- Use `data_query` for local CSV/Excel/JSON files
 - Use `data_visualize` for generating charts
 - Use `report_generate` for final report compilation
 - Use `file_read` / `file_write` for workspace I/O

@@ -18,6 +18,7 @@ expired session can be resumed from the session log.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import time
@@ -50,6 +51,7 @@ from dawu_agent.core.events import (
 from dawu_agent.core.session import SessionEventLog
 from dawu_agent.core.state import AgentRunState, AgentState
 from dawu_agent.core.verifier import DefaultVerifierCheck, Verifier
+from dawu_agent.data.access import TablePolicy
 from dawu_agent.llm.base import ILLMClient, Message, ToolCall
 from dawu_agent.llm.factory import LLMClientFactory
 from dawu_agent.multi.coordinator import Coordinator
@@ -109,10 +111,9 @@ class Agent:
         self._session_log: SessionEventLog | None = None
         self._llm_client: ILLMClient | None = None
         self._primary_llm_client: ILLMClient | None = None
-        self._tool_registry = ToolRegistry(
-            max_concurrent=settings.tools.max_concurrent_tools
-            if hasattr(settings, "tools") else 5,
-        )
+        self._tool_registry = ToolRegistry(max_concurrent=settings.tools.max_concurrent_tools)
+        # Connected MCP adapters, kept so shutdown() can close their processes
+        self._mcp_adapters: list[MCPAdapter] = []
         # Context management
         self._compression_pipeline: CompressionPipeline | None = None
         self._memory_manager: MemoryManager | None = None
@@ -267,12 +268,16 @@ class Agent:
                 max_sub_agents=self.settings.multi_agent.max_sub_agents,
             )
 
+        self._data_subsystem: Any = None
         self._register_builtin_tools()
+        # 链路 B (data_plan_and_execute) shares the agent's LLM client for
+        # intent parsing / SQL generation inside the analyst.
+        if self._data_subsystem is not None:
+            self._data_subsystem.llm = self._llm_client
 
         await self._hook_system.register("PreToolUse", search_time_aware_hook, priority=30)
 
-        if hasattr(self.settings, "tools") and hasattr(self.settings.tools, "mcp_servers"):
-            await self._connect_mcp_servers()
+        await self._connect_mcp_servers()
 
         if self._use_dspy and self._llm_client:
             self._configure_dspy()
@@ -324,6 +329,94 @@ class Agent:
         for tool in core_tools:
             self._tool_registry.register(tool, core=True)
 
+        # Data subsystem (external databases): built from the `data:` config
+        # section. A broken catalog path must never prevent agent start-up.
+        from dawu_agent.data.context import DataSubsystem
+        from dawu_agent.tools.builtin.db_tools import (
+            CrossSourceQueryTool,
+            DataCheckAvailabilityTool,
+            DataPlanAndExecuteTool,
+            DBConnectTool,
+            DescribeTableTool,
+            ListSourcesTool,
+            LookupMetricTool,
+            ProfileColumnTool,
+            RunReadOnlySQLTool,
+            SaveVerifiedQueryTool,
+            SearchCatalogTool,
+            SearchKnowledgeTool,
+            SurveyDatasourceTool,
+        )
+
+        try:
+            self._data_subsystem = DataSubsystem.from_settings(self.settings)
+            # Data-scope DENY rules reach into SQL validation (table-level).
+            self._data_subsystem.executor.table_policy = TablePolicy.from_rules(
+                self._permission_manager.get_effective_rules()
+            )
+        except Exception as e:  # noqa: BLE001 - logged, agent stays functional
+            self.telemetry.logger.warning("data.subsystem_init_failed", error=str(e))
+            self._data_subsystem = None
+        data_tools = [
+            ListSourcesTool(self._data_subsystem),
+            DBConnectTool(self._data_subsystem),
+            SurveyDatasourceTool(self._data_subsystem),
+            DataCheckAvailabilityTool(self._data_subsystem),
+            DataPlanAndExecuteTool(self._data_subsystem),
+            DescribeTableTool(self._data_subsystem),
+            SearchCatalogTool(self._data_subsystem),
+            SearchKnowledgeTool(self._data_subsystem),
+            LookupMetricTool(self._data_subsystem),
+            ProfileColumnTool(self._data_subsystem),
+            RunReadOnlySQLTool(self._data_subsystem),
+            SaveVerifiedQueryTool(self._data_subsystem),
+            CrossSourceQueryTool(self._data_subsystem),
+        ]
+        for tool in data_tools:
+            self._tool_registry.register(tool)
+        # Trigger words keep the data tools reachable without making them
+        # core (preserves the stable prompt-cache prefix).
+        self._tool_registry.register_triggers(
+            "run_readonly_sql",
+            ["SQL", "sql", "数据库", "查询", "取数", "统计", "多少", "数据"],
+        )
+        self._tool_registry.register_triggers(
+            "describe_table", ["表结构", "字段", "列名", "describe", "schema"]
+        )
+        self._tool_registry.register_triggers(
+            "list_sources", ["数据源", "数据库列表", "data source", "连接"]
+        )
+        self._tool_registry.register_triggers("db_connect", ["连接数据库", "添加数据源", "接入"])
+        self._tool_registry.register_triggers(
+            "survey_datasource",
+            ["调研", "分析数据结构", "梳理表关系", "数据地图", "存档表结构", "survey"],
+        )
+        self._tool_registry.register_triggers(
+            "search_catalog", ["哪些表", "哪张表", "字段含义", "数据字典", "表关系", "catalog"]
+        )
+        self._tool_registry.register_triggers(
+            "search_knowledge", ["知识库", "口径", "业务规则", "文档", "说明文档", "knowledge"]
+        )
+        self._tool_registry.register_triggers(
+            "lookup_metric", ["指标", "度量", "metric", "GMV", "转化率", "口径是什么"]
+        )
+        self._tool_registry.register_triggers(
+            "save_verified_query", ["保存查询", "记下这个SQL", "verified query", "固化查询"]
+        )
+        data_qa_triggers = ["分析", "多少", "统计", "总额", "平均", "排名", "趋势", "占比"]
+        self._tool_registry.register_triggers(
+            "data_plan_and_execute", data_qa_triggers + ["指标", "报表", "图表"]
+        )
+        self._tool_registry.register_triggers(
+            "data_check_availability", ["能否回答", "能不能算", "有没有数据", "数据是否支持"]
+        )
+        self._tool_registry.register_triggers(
+            "profile_column", ["数据质量", "空值率", "值分布", "profile", "画像"]
+        )
+        self._tool_registry.register_triggers(
+            "cross_source_query", ["跨库", "跨数据源", "跨源", "cross source", "两个库"]
+        )
+
         # Auto-discover SKILL.md-based skills from ./skills and register each
         # as a single tool. Trigger keywords are stored on the registry so
         # that `get_for_llm(context_hint=...)` force-includes a skill tool
@@ -336,16 +429,25 @@ class Agent:
             self.telemetry.logger.error("skills.load_failed", error=str(e))
 
     async def _connect_mcp_servers(self) -> None:
-        """Connect to configured MCP servers."""
+        """Connect to configured MCP servers (``tools.mcp_servers``).
+
+        Each server is isolated: a missing binary or a handshake that never
+        completes is logged and skipped, never fatal to agent start-up.
+        """
+        timeout = self.settings.tools.mcp_connect_timeout_seconds
         for server_config in self.settings.tools.mcp_servers:
             if not server_config.get("enabled", True):
+                self.telemetry.logger.info(
+                    "mcp.skipped_disabled", server=server_config.get("name")
+                )
                 continue
+            adapter = MCPAdapter(server_config)
             try:
-                adapter = MCPAdapter(server_config)
-                await adapter.connect()
+                await asyncio.wait_for(adapter.connect(), timeout=timeout)
                 mcp_tools = adapter.wrap_tools()
                 for tool in mcp_tools:
                     self._tool_registry.register(tool)
+                self._mcp_adapters.append(adapter)
                 self.telemetry.logger.info(
                     "mcp.connected",
                     server=server_config.get("name"),
@@ -355,8 +457,20 @@ class Agent:
                 self.telemetry.logger.error(
                     "mcp.connection_failed",
                     server=server_config.get("name"),
-                    error=str(e),
+                    error=f"{type(e).__name__}: {e}",
                 )
+                with contextlib.suppress(Exception):
+                    await adapter.disconnect()
+
+    async def _disconnect_mcp_servers(self) -> None:
+        for adapter in self._mcp_adapters:
+            try:
+                await adapter.disconnect()
+            except Exception as e:
+                self.telemetry.logger.error(
+                    "mcp.disconnect_failed", server=adapter.name, error=str(e)
+                )
+        self._mcp_adapters = []
 
     async def shutdown(self) -> None:
         """Gracefully shutdown agent."""
@@ -369,6 +483,7 @@ class Agent:
             except Exception as e:
                 self.telemetry.logger.error("memory.auto_dream_failed", error=str(e))
 
+        await self._disconnect_mcp_servers()
         self._state.status = AgentState.IDLE
 
     async def run_turn(self, user_input: str) -> str:

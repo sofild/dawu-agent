@@ -50,9 +50,18 @@ class Action(Enum):
     ASK = "ask"
 
 
-READ_ONLY_TOOLS: frozenset[str] = frozenset({"file_read", "file_list", "data_query"})
-WRITE_TOOLS: frozenset[str] = frozenset({"file_write", "file_edit"})
+READ_ONLY_TOOLS: frozenset[str] = frozenset({
+    "file_read", "file_list", "data_query",
+    # Database access tools: read-only by construction (guarded SELECT only).
+    "list_sources", "describe_table", "run_readonly_sql", "search_catalog",
+    "profile_column", "data_check_availability", "data_plan_and_execute",
+    "search_knowledge", "lookup_metric", "cross_source_query",
+})
+WRITE_TOOLS: frozenset[str] = frozenset({"file_write", "file_edit", "save_verified_query"})
 EXECUTE_TOOLS: frozenset[str] = frozenset({"bash", "python_execute"})
+# Data-admin actions: they change runtime state (registering a source) or scan
+# a whole database (survey), so they ask even though they are not writes.
+DATA_ADMIN_TOOLS: frozenset[str] = frozenset({"db_connect", "survey_datasource"})
 
 # Level assigned to a user rule for each action.  Deny always outranks ask,
 # which outranks allow, regardless of the order rules are loaded in.
@@ -90,6 +99,14 @@ def _path_matches(path: str, glob: str) -> bool:
     )
 
 
+def tables_in_sql(sql: str) -> list[str]:
+    """Best-effort table names after FROM/JOIN (enough for permission matching)."""
+    return [
+        match.rsplit(".", 1)[-1]
+        for match in re.findall(r"\b(?:from|join)\s+([A-Za-z_][\w.]*)", sql or "", re.IGNORECASE)
+    ]
+
+
 @dataclass
 class PermissionRule:
     """Single permission rule.
@@ -104,12 +121,19 @@ class PermissionRule:
     - ``process`` : ``pattern`` is matched as a glob/prefix against each shell
                     segment of the call's ``command`` (``sudo*``, ``rm -rf /``).
     - ``network`` : ``pattern`` is matched against the call's ``url``.
+    - ``data``    : ``pattern`` is a tool-name glob and ``target`` a
+                    ``source`` or ``source.table`` glob (``hr_db``,
+                    ``hr_db.salary*``). The call matches when its ``source``
+                    (or ``source.table`` for the tables named in its ``sql`` /
+                    ``table`` arguments) hits the target. DENY rules are also
+                    pushed into SQL validation (see ``data/access.py``), so a
+                    table hidden by an alias or a subquery stays denied.
     """
 
     pattern: str
     action: Action
     level: int  # 0-6, lower = higher priority
-    scope: str  # tool | path | network | process
+    scope: str  # tool | path | network | process | data
     target: str | None = None  # e.g. file glob pattern
 
     def matches(self, tool_name: str, params: dict[str, Any]) -> bool:
@@ -121,6 +145,19 @@ class PermissionRule:
                 return True
             path = params.get("path")
             return path is not None and _path_matches(str(path), self.target)
+
+        if self.scope == "data":
+            if self.target is None:
+                return False
+            # ``pattern`` is a tool-name glob; "|" separates alternatives.
+            if not any(fnmatch.fnmatch(tool_name, p) for p in self.pattern.split("|")):
+                return False
+            source = str(params.get("source") or "")
+            tables = tables_in_sql(str(params.get("sql") or ""))
+            if params.get("table"):
+                tables.append(str(params["table"]))
+            candidates = {source, *(f"{source}.{table}" for table in tables if source)}
+            return any(fnmatch.fnmatch(c, self.target) for c in candidates)
 
         if self.scope == "path":
             path = params.get("path")
@@ -280,8 +317,12 @@ class PermissionManager:
                 decision_chain=decision_chain,
             )
 
-        # Level 6: default fallback — ask for write/execute, allow reads.
-        if tool_name in WRITE_TOOLS or tool_name in EXECUTE_TOOLS:
+        # Level 6: default fallback — ask for write/execute/data-admin, allow reads.
+        if (
+            tool_name in WRITE_TOOLS
+            or tool_name in EXECUTE_TOOLS
+            or tool_name in DATA_ADMIN_TOOLS
+        ):
             return PermissionDecision(
                 action=Action.ASK,
                 reason="default mode: write/execute requires confirmation",

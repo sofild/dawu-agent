@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from dawu_agent.context.embeddings import EmbeddingProvider, HashEmbeddingProvider
 from dawu_agent.llm.base import Message
 
 
@@ -41,6 +42,7 @@ class MemoryManager:
         embedding_model: str = "text-embedding-3-small",
         similarity_threshold: float = 0.75,
         max_results: int = 5,
+        embedder: EmbeddingProvider | None = None,
     ) -> None:
         self.persist_dir = Path(persist_dir)
         self.persist_dir.mkdir(parents=True, exist_ok=True)
@@ -48,6 +50,8 @@ class MemoryManager:
         self.embedding_model = embedding_model
         self.similarity_threshold = similarity_threshold
         self.max_results = max_results
+        # Fixed at construction: a collection's vectors must share one space.
+        self._embedder: EmbeddingProvider = embedder or HashEmbeddingProvider()
 
         self._client: Any = None
         self._collection: Any = None
@@ -75,18 +79,8 @@ class MemoryManager:
             )
 
     def _compute_embedding(self, text: str) -> list[float]:
-        """Compute a deterministic embedding without external dependencies."""
-        import hashlib
-        import math
-        hash_bytes = hashlib.sha256(text.encode()).digest()
-        embedding = []
-        for i in range(384):
-            val = (hash_bytes[i % 32] + i * 7) % 256 - 128
-            embedding.append(float(val) / 128.0)
-        norm = math.sqrt(sum(x * x for x in embedding))
-        if norm > 0:
-            embedding = [x / norm for x in embedding]
-        return embedding
+        """Vector for ``text`` from the configured provider (hash by default)."""
+        return self._embedder.embed([text])[0]
 
     async def add(
         self,

@@ -5,6 +5,8 @@ Usage (from the project root, ``PYTHONPATH=src``)::
     python evals/run.py --suite regression --k 2
     python evals/run.py --suite all --k 3 --update-baseline
     python evals/run.py --suite regression --fail-on-regression   # CI gate
+    python evals/run.py --suite data_qa --k 1                     # needs a model key
+    python evals/run.py --check-golden                             # fixture self-test, no key
 
 pass^k: a scenario counts as passed only when **all** ``k`` runs pass.  A
 single flaky failure is therefore visible instead of being averaged away.
@@ -31,7 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from dawu_agent.config.loader import ConfigLoader, Settings  # noqa: E402
+from dawu_agent.config.loader import ConfigLoader, DataSourceConfig, Settings  # noqa: E402
 from dawu_agent.core.agent import Agent  # noqa: E402
 from dawu_agent.core.events import AgentEvent, ErrorEvent, ToolUseEvent  # noqa: E402
 from dawu_agent.observability.telemetry import TelemetryManager  # noqa: E402
@@ -39,7 +41,7 @@ from evals.graders import grade_all  # noqa: E402
 from evals.scenarios import EvalScenario, scenarios_for_suite  # noqa: E402
 
 BASELINE_PATH = ROOT / "evals" / "baseline.json"
-SUITES = ("capability", "regression")
+SUITES = ("capability", "regression", "data_qa")
 
 
 def _eval_settings(env: str) -> Settings:
@@ -49,6 +51,30 @@ def _eval_settings(env: str) -> Settings:
     settings.enable_multi_agent = False
     settings.use_dspy = False
     return settings
+
+
+def _register_golden_fixture(settings: Settings) -> None:
+    """Point the agent's data subsystem at the golden fixture only.
+
+    Catalog, semantic dir and result spills go to the fixture's temp directory
+    so an eval run never touches ``data_catalog/`` or ``workspace/`` in the
+    checkout; the knowledge base is the real ``evals/golden/knowledge``.
+    """
+    from evals.golden import FIXTURE_SOURCE, KNOWLEDGE_DIR, build_fixture
+
+    db_path = build_fixture(fresh=True)
+    work = db_path.parent
+    settings.data.sources = [
+        DataSourceConfig(
+            name=FIXTURE_SOURCE,
+            url=f"sqlite:///{db_path}",
+            description="Golden shop fixture for the data_qa eval suite",
+        )
+    ]
+    settings.data.catalog_path = str(work / "catalog.db")
+    settings.data.semantic_dir = str(work / "semantic")
+    settings.data.knowledge_dir = str(KNOWLEDGE_DIR)
+    settings.data.results_dir = str(work / "results")
 
 
 async def run_scenario_once(settings: Settings, scenario: EvalScenario) -> list[AgentEvent]:
@@ -89,6 +115,8 @@ async def evaluate(
     """Run every scenario of ``suite`` ``k`` times; return the report dict."""
     scenarios = scenarios_for_suite(suite)
     settings = _eval_settings(env)
+    if suite in ("data_qa", "all"):
+        _register_golden_fixture(settings)
     results: list[dict[str, Any]] = []
     started = time.monotonic()
 
@@ -190,6 +218,23 @@ def update_baseline(report: dict[str, Any]) -> str:
     return f"baseline updated for suite '{report['suite']}'"
 
 
+# ── Golden-set self-test ────────────────────────────────────────────────
+
+
+def _print_golden_check() -> int:
+    """Run every gold SQL on the fixture and print the expected results."""
+    from evals.graders import check_golden
+
+    print("=== data_qa golden set check ===")
+    failed = 0
+    for entry in check_golden():
+        mark = "OK  " if entry["ok"] else "FAIL"
+        print(f"  [{mark}] {entry['id']:<8} {entry['name']:<34} rows={entry['rows']}")
+        failed += int(not entry["ok"])
+    print("RESULT: OK" if not failed else f"RESULT: {failed} gold SQL statement(s) failed")
+    return 1 if failed else 0
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────
 
 
@@ -225,7 +270,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fail-on-regression", action="store_true", help="exit 1 when below baseline"
     )
+    parser.add_argument(
+        "--check-golden",
+        action="store_true",
+        help="only self-test the data_qa golden set (no model key needed)",
+    )
     args = parser.parse_args(argv)
+
+    if args.check_golden:
+        return _print_golden_check()
 
     settings = _eval_settings(args.env)
     if not settings.llm.get_profile().api_key:

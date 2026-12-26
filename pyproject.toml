@@ -72,6 +72,11 @@ dependencies = [
     "numpy>=1.26.0",
     "openpyxl>=3.1.0,<4.0.0",
 
+    # Data-source access & SQL governance (schema survey + read-only execution)
+    "sqlglot>=23.0",
+    "duckdb>=0.10.0",
+    "aiosqlite>=0.20.0",
+
     # DSPy (declarative LLM programming & optimization)
     "dspy>=3.0.0",
 
@@ -83,6 +88,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Optional DB drivers: install only the ones you need, e.g. pip install -e ".[mysql,postgres]"
+mysql = ["pymysql>=1.1.0"]
+postgres = ["psycopg[binary]>=3.1.0"]
+oracle = ["oracledb>=2.0.0"]
+mssql = ["pyodbc>=5.0.0"]
+clickhouse = ["clickhouse-sqlalchemy>=0.3.0"]
 dev = [
     "pytest>=8.2.0",
     "pytest-asyncio>=0.23.0",

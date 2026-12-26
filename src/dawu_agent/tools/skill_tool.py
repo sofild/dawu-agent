@@ -23,40 +23,18 @@ from typing import Any
 from dawu_agent.tools.base import ConcurrencyMode, Tool, ToolCategory, ToolResult
 
 # ---------------------------------------------------------------------------
-# Base action whitelist. Each value is the ordered list of parameter names
-# the function accepts.
+# Fallback action schema, used only when a skill's scripts/ directory cannot
+# be introspected and SKILL.md declares no `exposed_actions`.
 #
 # Resolution order (per-skill, at registration time):
 #   1. If SKILL.md declares `exposed_actions` -> use that (manual override)
-#   2. Else, auto-generate from db_query.py public functions via inspect
-#   3. Fallback to this base whitelist if auto-generation fails
-#
-# This base dict is also kept as a safety net for legacy skills and as the
-# default schema for skills whose scripts/ directory can't be introspected.
+#   2. Else, auto-generate from the skill's scripts via inspect
+#   3. Else, fall back to this empty mapping: the skill's tool then reports
+#      "no actions available" instead of guessing. Business-specific actions
+#      must never be hardcoded here (see AGENTS.md: no hardcoded business
+#      logic) — they belong to the skill directory itself.
 # ---------------------------------------------------------------------------
-BASE_ACTION_SCHEMAS: dict[str, list[str]] = {
-    "query": ["sql", "db", "params"],
-    "list_schools": ["limit"],
-    "get_school": ["name", "dept_code"],
-    "list_models": [],
-    "get_model_config": ["model_id"],
-    "get_all_norms_for_model": ["model_id"],
-    "get_school_model_task": ["school_id", "model_id"],
-    "get_all_school_tasks": ["school_id"],
-    "get_indicator_scores": ["task_id", "norm_ids"],
-    "get_data_points": ["task_id"],
-    "analyze_school_indicators": ["school_name", "model_id"],
-    "search_tables": ["keyword", "limit"],
-    "fetch_school_data": ["table_code", "dept_code", "limit"],
-    "get_table_schema": ["table_code"],
-    "list_db2_tables": ["limit"],
-    "search_and_fetch_school_data": ["keyword", "school_name", "table_limit"],
-    "decode_enum": ["table_code", "field_code", "value"],
-    "get_field_enum_dict": ["table_code", "field_code"],
-    "list_data_sets": [],
-    "get_data_set_versions": ["data_set_id"],
-    "to_json": ["data", "indent"],
-}
+BASE_ACTION_SCHEMAS: dict[str, list[str]] = {}
 
 # Functions whose names look risky to expose even if defined in db_query.py.
 # Belt-and-suspenders: auto-generation already skips names starting with `_`,

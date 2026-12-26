@@ -2,11 +2,71 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any
 
 from dawu_agent.tools.base import ConcurrencyMode, Tool, ToolCategory, ToolResult
 from dawu_agent.tools.builtin.file_tools import _resolve_output_path
+
+# AST whitelist for data_query's pandas expressions: method chains, indexing,
+# arithmetic and comparisons over df/pd only — no imports, comprehensions,
+# lambdas or private attributes.
+_ALLOWED_EXPR_NODES = (
+    ast.Expression,
+    ast.Attribute,
+    ast.Call,
+    ast.Constant,
+    ast.Name,
+    ast.Subscript,
+    ast.keyword,
+    ast.Load,
+    ast.BinOp,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.Pow,
+    ast.UnaryOp,
+    ast.USub,
+    ast.UAdd,
+    ast.Not,
+    ast.BoolOp,
+    ast.And,
+    ast.Or,
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.In,
+    ast.NotIn,
+    ast.Tuple,
+    ast.List,
+    ast.Slice,
+)
+_ALLOWED_NAMES = frozenset({"df", "pd"})
+
+
+def _safe_eval(expression: str, namespace: dict[str, Any]) -> Any:
+    """Evaluate a df/pd expression after validating every AST node (no raw eval)."""
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"invalid pandas expression: {e}") from e
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_EXPR_NODES):
+            raise ValueError(f"disallowed syntax in pandas expression: {type(node).__name__}")
+        if isinstance(node, ast.Name) and node.id not in _ALLOWED_NAMES:
+            raise ValueError(f"unknown name in pandas expression: {node.id}")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError(f"access to private attributes is not allowed: {node.attr}")
+    code = compile(tree, "<pandas-expr>", "eval")
+    return eval(code, {"__builtins__": {}}, namespace)  # noqa: S307 - AST-validated above
 
 
 class DataQueryTool(Tool):
@@ -19,14 +79,16 @@ class DataQueryTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Execute data queries and transformations using pandas or SQL. "
+            "Execute data transformations on local files using pandas expressions. "
             "Supports CSV, Excel, JSON, and Parquet files. "
-            "Use this for filtering, aggregating, joining, or analyzing datasets. "
-            "Do NOT use this for general file reading - use file_read instead.\n"
+            "Use this for filtering, aggregating, joining, or analyzing file datasets. "
+            "Do NOT use this for database sources - use run_readonly_sql instead, "
+            "and do NOT use it for general file reading - use file_read instead.\n"
             "Parameters:\n"
-            "  - source (string, required): Path to data file or 'memory' for in-memory data\n"
-            "  - query_type (string, required): 'pandas' or 'sql'\n"
-            "  - operation (string, required): Python code (pandas) or SQL query\n"
+            "  - source (string, required): Path to a data file\n"
+            "  - query_type (string, required): must be 'pandas'\n"
+            "  - operation (string, required): pandas expression over `df` "
+            "(e.g. df.groupby('city')['amount'].sum())\n"
             "  - output_path (string, optional): Save result to this path. "
             "If only a filename is given, it will be saved under workspace/.\n"
             "Returns: Query results as formatted string or summary"
@@ -39,16 +101,16 @@ class DataQueryTool(Tool):
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "Path to data file or 'memory'",
+                    "description": "Path to data file",
                 },
                 "query_type": {
                     "type": "string",
-                    "enum": ["pandas", "sql"],
-                    "description": "Query language to use",
+                    "enum": ["pandas"],
+                    "description": "Query language to use (pandas expressions only)",
                 },
                 "operation": {
                     "type": "string",
-                    "description": "Pandas code or SQL query to execute",
+                    "description": "Pandas expression to execute over `df`",
                 },
                 "output_path": {
                     "type": "string",
@@ -100,9 +162,11 @@ class DataQueryTool(Tool):
 
             # Execute query
             if query_type == "pandas":
-                # Execute pandas code in restricted namespace
-                namespace = {"df": df, "pd": pd}
-                result = eval(operation, {"__builtins__": {}}, namespace)
+                # Validate the expression against an AST whitelist before evaluating.
+                try:
+                    result = _safe_eval(operation, {"df": df, "pd": pd})
+                except ValueError as e:
+                    return ToolResult.error(str(e))
 
                 if isinstance(result, pd.DataFrame):
                     output = f"Shape: {result.shape}\n\n{result.head(50).to_string()}"
@@ -112,15 +176,11 @@ class DataQueryTool(Tool):
                     output = str(result)
 
             elif query_type == "sql":
-                try:
-                    result = (
-                        df.query(operation)
-                        if "@" not in operation
-                        else pd.read_sql(operation, None)
-                    )
-                    output = f"Shape: {result.shape}\n\n{result.head(50).to_string()}"
-                except Exception as e:
-                    return ToolResult.error(f"SQL query failed: {e}")
+                return ToolResult.error(
+                    "SQL on local files is not supported. For database sources use the "
+                    "run_readonly_sql tool; for file data use query_type='pandas' "
+                    "(e.g. df.groupby('col')['x'].sum())."
+                )
             else:
                 return ToolResult.error(f"Unknown query_type: {query_type}")
 

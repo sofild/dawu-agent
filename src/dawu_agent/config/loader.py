@@ -191,6 +191,23 @@ class AgentConfig(BaseSettings):
     })
 
 
+class ToolsConfig(BaseSettings):
+    """Tool registry and MCP server configuration (``tools:`` in YAML).
+
+    Only keys the agent actually consumes are declared; the rest of the
+    YAML block is ignored instead of failing the whole config load.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="TOOLS_", extra="ignore")
+
+    max_concurrent_tools: int = 5
+    # Each entry: {name, transport: stdio, command, args?, env?, enabled?}
+    mcp_servers: list[dict[str, Any]] = Field(default_factory=list)
+    # Upper bound for one MCP server handshake; a server that never answers
+    # must not block agent start-up.
+    mcp_connect_timeout_seconds: float = 10.0
+
+
 class PermissionsSettings(BaseSettings):
     """Permission configuration (default mode + user rules).
 
@@ -263,6 +280,74 @@ class MultiAgentConfig(BaseSettings):
     communication_mode: str = "hierarchical"
 
 
+class DataSourceConfig(BaseSettings):
+    """One external data source (``data.sources`` entry).
+
+    ``url`` is a SQLAlchemy URL; credentials should come from env vars via
+    ``${VAR}`` interpolation so they never land in the YAML file or the
+    catalog. ``read_only`` is enforced at the connection level, not just as
+    a convention.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    name: str
+    url: str = ""
+    # Optional description supplied by the user (hot-start documentation).
+    description: str = ""
+    read_only: bool = True
+    # Restrict surveying/querying to these schemas; empty = all non-system.
+    include_schemas: list[str] = Field(default_factory=list)
+    max_rows: int = 500
+    timeout_ms: int = 30_000
+
+
+class DataConfig(BaseSettings):
+    """Data-subsystem configuration (``data:`` in YAML).
+
+    Covers external data sources, the asset catalog (SQLite), the semantic
+    layer directory (YAML metric definitions) and survey limits.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="DATA_", extra="ignore")
+
+    sources: list[DataSourceConfig] = Field(default_factory=list)
+    catalog_path: str = "data_catalog/catalog.db"
+    semantic_dir: str = "data_catalog/semantic"
+    knowledge_dir: str = "knowledge"
+    # Directory where oversized query results are spilled (never fed back to
+    # the LLM verbatim — only a summary + file link is returned).
+    results_dir: str = "workspace/results"
+    # Rows above which a result is spilled to disk instead of returned inline.
+    inline_max_rows: int = 200
+    survey_sample_rows: int = 5000
+    # Hard cap for one query's estimated scan volume (0 = unlimited).
+    max_scan_rows: int = 0
+    # PII governance: values of archived columns flagged pii (plus phone/ID/card
+    # like strings) are masked before rows leave the executor.
+    mask_pii: bool = True
+    # Data cost budget per agent session (0 = unlimited on that dimension).
+    max_queries_per_session: int = 200
+    max_rows_per_session: int = 100_000
+    max_query_ms_per_session: int = 600_000
+
+
+class MCPServerConfig(BaseSettings):
+    """Built-in data MCP server (``python -m dawu_agent.server.mcp_server``).
+
+    ``enabled`` only records intent for hosts that auto-start it; the server
+    itself runs on demand. ``transport`` is ``stdio`` (default) or ``http``
+    (streamable HTTP on host:port).
+    """
+
+    model_config = SettingsConfigDict(env_prefix="MCP_SERVER_", extra="ignore")
+
+    enabled: bool = False
+    transport: str = "stdio"
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+
 class Settings(BaseSettings):
     """Root settings with 7-level priority support."""
 
@@ -284,6 +369,9 @@ class Settings(BaseSettings):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     multi_agent: MultiAgentConfig = Field(default_factory=MultiAgentConfig)
     permissions: PermissionsSettings = Field(default_factory=PermissionsSettings)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    data: DataConfig = Field(default_factory=DataConfig)
+    mcp_server: MCPServerConfig = Field(default_factory=MCPServerConfig)
 
     # Feature flags
     enable_multi_agent: bool = Field(default=True, alias="ENABLE_MULTI_AGENT")

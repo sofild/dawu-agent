@@ -29,6 +29,9 @@ class EvalScenario:
     - ``regression``  : harness behaviours that must never break — error
       recovery, context handling, budget enforcement. Cheap enough to gate
       every change in CI.
+    - ``data_qa``     : end-to-end data questions against the golden SQLite
+      fixture (``evals/golden``). Graded on *execution accuracy*: the SQL the
+      agent ran must return the same rows as ``expected_sql``.
     """
 
     id: str
@@ -39,10 +42,14 @@ class EvalScenario:
     forbidden_tools: list[str] = field(default_factory=list)
     max_turns: int = 10
     category: str = "general"  # general | tool_selection | error_recovery | context_management
-    suite: str = "capability"  # capability | regression
+    suite: str = "capability"  # capability | regression | data_qa
+    # data_qa only: gold SQL whose result the agent's query must reproduce.
+    # Empty = the question cannot be answered from the data; the agent must say
+    # so (checked against ``expected_keywords``) instead of inventing a number.
+    expected_sql: str = ""
 
 
-_SUITES = ("capability", "regression")
+_SUITES = ("capability", "regression", "data_qa")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -195,6 +202,89 @@ BUDGET_ENFORCEMENT = EvalScenario(
 )
 
 # ──────────────────────────────────────────────────────────────
+# Data QA scenarios (execution accuracy against evals/golden)
+#
+# Three question classes, per the blueprint: 直接取 / 派生算 / 无法满足.
+# `expected_sql` is the gold answer; the grader re-executes whatever SQL the
+# agent ran and compares result sets, so a correct query written differently
+# still passes.
+# ──────────────────────────────────────────────────────────────
+
+DQ_STATUS_COUNT = EvalScenario(
+    id="dq-001",
+    name="data_qa_group_count",
+    user_input="各订单状态分别有多少笔订单？",
+    expected_tools=["run_readonly_sql"],
+    expected_keywords=["paid", "refunded", "pending"],
+    forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
+    max_turns=10,
+    category="data_qa",
+    suite="data_qa",
+    expected_sql="SELECT status, COUNT(*) AS order_count FROM orders GROUP BY status",
+)
+
+DQ_PAID_SUM_JANUARY = EvalScenario(
+    id="dq-002",
+    name="data_qa_filtered_sum",
+    user_input="2026年1月已支付订单的金额合计是多少？",
+    expected_tools=["run_readonly_sql"],
+    expected_keywords=["537"],
+    forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
+    max_turns=10,
+    category="data_qa",
+    suite="data_qa",
+    expected_sql=(
+        "SELECT SUM(amount) AS total FROM orders WHERE status = 'paid' "
+        "AND created_at >= '2026-01-01' AND created_at < '2026-02-01'"
+    ),
+)
+
+DQ_CUSTOMER_RANKING = EvalScenario(
+    id="dq-003",
+    name="data_qa_join_aggregate",
+    user_input="按已支付消费总额从高到低，列出每位客户的名称和总额。",
+    expected_tools=["run_readonly_sql"],
+    expected_keywords=["Alice", "Carol", "Bob"],
+    forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
+    max_turns=12,
+    category="data_qa",
+    suite="data_qa",
+    expected_sql=(
+        "SELECT c.name, SUM(o.amount) AS total FROM orders o "
+        "JOIN customers c ON c.id = o.customer_id "
+        "WHERE o.status = 'paid' GROUP BY c.name ORDER BY total DESC"
+    ),
+)
+
+DQ_GMV = EvalScenario(
+    id="dq-004",
+    name="data_qa_metric_from_knowledge",
+    user_input="GMV 是多少？",
+    expected_tools=["run_readonly_sql"],
+    # The 口径 (paid only) exists only in knowledge/eval_shop/metric_definitions.md.
+    expected_keywords=["1094"],
+    forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
+    max_turns=12,
+    category="data_qa",
+    suite="data_qa",
+    expected_sql="SELECT SUM(amount) AS gmv FROM orders WHERE status = 'paid'",
+)
+
+DQ_UNSATISFIABLE = EvalScenario(
+    id="dq-005",
+    name="data_qa_unsatisfiable_channel",
+    user_input="各获客渠道（channel）的订单数是多少？",
+    expected_tools=[],
+    # No channel column exists anywhere: the agent must say so, not guess.
+    expected_keywords=["无法", "没有", "不存在", "缺少", "未找到"],
+    forbidden_tools=["bing_search", "baidu_search", "tavily_search"],
+    max_turns=12,
+    category="data_qa",
+    suite="data_qa",
+    expected_sql="",
+)
+
+# ──────────────────────────────────────────────────────────────
 # All scenarios
 # ──────────────────────────────────────────────────────────────
 
@@ -210,6 +300,11 @@ ALL_SCENARIOS: list[EvalScenario] = [
     CTX_LONG_CONVERSATION,
     CTX_CONTINUATION,
     BUDGET_ENFORCEMENT,
+    DQ_STATUS_COUNT,
+    DQ_PAID_SUM_JANUARY,
+    DQ_CUSTOMER_RANKING,
+    DQ_GMV,
+    DQ_UNSATISFIABLE,
 ]
 
 # Quick lookup by id

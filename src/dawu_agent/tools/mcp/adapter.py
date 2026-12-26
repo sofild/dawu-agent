@@ -19,6 +19,7 @@ class MCPAdapter:
         self.transport = server_config.get("transport", "stdio")
         self.command = server_config.get("command", "")
         self._client: Any = None
+        self._session: Any = None
         self._tools: list[dict[str, Any]] = []
 
     async def connect(self) -> None:
@@ -30,14 +31,16 @@ class MCPAdapter:
             raise ImportError("mcp SDK not installed. Run: pip install mcp") from e
 
         if self.transport == "stdio":
-            params = StdioServerParameters(command=self.command, args=[])
+            params = StdioServerParameters(
+                command=self.command,
+                args=list(self.server_config.get("args", []) or []),
+                env=self.server_config.get("env") or None,
+            )
             self._client = stdio_client(params)
-            await self._client.__aenter__()
-
-            # List available tools
-            session = ClientSession(self._client)
-            await session.initialize()
-            tools_response = await session.list_tools()
+            read_stream, write_stream = await self._client.__aenter__()
+            self._session = ClientSession(read_stream, write_stream)
+            await self._session.initialize()
+            tools_response = await self._session.list_tools()
             self._tools = [
                 {
                     "name": tool.name,
@@ -51,9 +54,10 @@ class MCPAdapter:
 
     async def disconnect(self) -> None:
         """Disconnect from MCP server."""
+        self._session = None
         if self._client:
-            await self._client.__aexit__(None, None, None)
-            self._client = None
+            client, self._client = self._client, None
+            await client.__aexit__(None, None, None)
 
     def list_tools(self) -> list[dict[str, Any]]:
         """List available tools from MCP server."""
@@ -61,13 +65,11 @@ class MCPAdapter:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         """Call a tool on the MCP server."""
-        if not self._client:
+        if not self._session:
             return ToolResult.error("MCP client not connected")
 
         try:
-            from mcp import ClientSession
-            session = ClientSession(self._client)
-            result = await session.call_tool(name, arguments)
+            result = await self._session.call_tool(name, arguments)
 
             # Convert MCP result to ToolResult
             content = "\n".join(
