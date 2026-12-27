@@ -232,8 +232,13 @@ class Agent:
 
     # ── Lifecycle ───────────────────────────────────────────────────────
 
-    async def initialize(self) -> None:
-        """Initialize agent subsystems."""
+    async def initialize(self, *, session_id: str | None = None) -> None:
+        """Initialize agent subsystems.
+
+        ``session_id`` names the WAL file under ``sessions/``; hosts such as the
+        Web UI pass their own stable ID so a conversation can be listed and
+        replayed later.  Without it a random UUID is used as before.
+        """
         if self._initialized:
             return
 
@@ -242,7 +247,7 @@ class Agent:
         self._llm_client = LLMClientFactory.create(self.settings.llm)
         self._primary_llm_client = self._llm_client
 
-        self._session_log = SessionEventLog()
+        self._session_log = SessionEventLog(session_id=session_id)
 
         if self._llm_client:
             self._compression_pipeline = CompressionPipeline(
@@ -307,7 +312,9 @@ class Agent:
         if budget_cfg:
             allowed = BudgetConfig.__dataclass_fields__
             return Budget(BudgetConfig(**{k: v for k, v in budget_cfg.items() if k in allowed}))
-        return Budget(BudgetConfig(max_turns=self.settings.agent.max_turns))
+        # 未显式配置会话预算时不设上限；单次用户消息内的轮次上限由
+        # AgentRunState.check_expired() 按 max_turns 执行，并在每次新输入时重置。
+        return Budget(BudgetConfig())
 
     def _configure_dspy(self) -> None:
         try:

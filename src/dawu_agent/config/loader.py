@@ -177,7 +177,8 @@ class AgentConfig(BaseSettings):
 
     # Session budget for the four-level degradation chain (see
     # dawu_agent.core.budget.BudgetConfig).  All zero = unlimited, so by
-    # default only the turn limit above is enforced.  Example:
+    # default no session-wide cap is enforced; `max_turns` above is the
+    # per-user-message loop limit, reset on every new input.  Example:
     #   budget: {max_tokens: 500000, max_cost_usd: 5.0}
     budget: dict[str, Any] | None = None
 

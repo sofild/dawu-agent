@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>大悟智能体 · 工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f5bff'/%3E%3Cpath d='M9 8h14v3H9zm0 6h10v3H9zm0 6h14v3H9z' fill='white'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var theme = localStorage.getItem("dawu.theme");
+        if (theme === "dark" || theme === "light") {
+          document.documentElement.dataset.theme = theme;
+        }
+      } catch (error) {
+        /* storage unavailable */
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/css/base.css" />
+  <link rel="stylesheet" href="/css/workbench.css" />
+</head>
+<body class="app-body">
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="侧边栏">
+      <div class="sidebar-head">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">大</div>
+          <div class="brand-copy">
+            <div class="brand-name">大悟智能体</div>
+            <div class="brand-sub">AGENT WORKBENCH</div>
+          </div>
+        </div>
+        <button class="icon-btn sidebar-close" id="sidebar-close-btn" aria-label="关闭侧边栏"></button>
+      </div>
+
+      <button class="new-session-btn" id="new-session-btn" type="button">
+        <span class="new-session-icon"></span>
+        <span>新建会话</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+
+      <nav class="primary-nav" aria-label="主导航">
+        <button class="nav-item active" data-view="chat" type="button">
+          <span class="nav-icon" data-icon="message"></span>
+          <span>会话工作台</span>
+        </button>
+        <button class="nav-item" data-view="data" type="button">
+          <span class="nav-icon" data-icon="database"></span>
+          <span>数据资产</span>
+        </button>
+      </nav>
+
+      <div class="session-section">
+        <div class="section-head">
+          <span>最近会话</span>
+          <button class="icon-btn xs" id="refresh-sessions-btn" type="button" title="刷新会话" aria-label="刷新会话"></button>
+        </div>
+        <div class="search-box">
+          <span class="search-icon" data-icon="search"></span>
+          <input id="session-search" type="search" placeholder="搜索会话" autocomplete="off" aria-label="搜索会话" />
+        </div>
+        <div class="session-list" id="session-list" role="list"></div>
+      </div>
+
+      <div class="sidebar-foot">
+        <button class="foot-btn" id="theme-toggle-btn" type="button" title="切换主题">
+          <span class="foot-icon" data-icon="moon"></span>
+          <span class="foot-label">深色模式</span>
+        </button>
+        <button class="foot-btn" id="capabilities-btn" type="button" title="查看 Agent 能力">
+          <span class="foot-icon" data-icon="layers"></span>
+          <span class="foot-label">运行能力</span>
+        </button>
+        <button class="foot-btn danger" id="logout-btn" type="button" title="退出登录">
+          <span class="foot-icon" data-icon="logout"></span>
+          <span class="foot-label">退出登录</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="sidebar-toggle-btn" type="button" title="显示/隐藏侧边栏" aria-label="显示或隐藏侧边栏"></button>
+          <div class="topbar-title-wrap">
+            <div class="topbar-eyebrow" id="topbar-eyebrow">会话工作台</div>
+            <h1 class="topbar-title" id="topbar-title">新会话</h1>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="run-status" id="run-status" data-state="idle">
+            <span class="run-status-dot"></span>
+            <span id="run-status-text">就绪</span>
+          </div>
+          <button class="icon-btn" id="clear-session-btn" type="button" title="清空当前会话" aria-label="清空当前会话"></button>
+          <button class="icon-btn" id="right-panel-toggle-btn" type="button" title="切换上下文面板" aria-label="切换上下文面板"></button>
+        </div>
+      </header>
+
+      <div class="workspace-body">
+        <main class="content-area">
+          <section class="chat-view" id="chat-view" aria-label="会话">
+            <div class="chat-scroll" id="chat-scroll">
+              <div class="chat-thread" id="chat-thread"></div>
+            </div>
+            <div class="composer-wrap">
+              <div class="composer" id="composer">
+                <textarea
+                  id="chat-input"
+                  class="composer-input"
+                  rows="1"
+                  placeholder="描述你的分析目标，或直接提问…"
+                  aria-label="输入消息"
+                ></textarea>
+                <div class="composer-bar">
+                  <div class="composer-hint">
+                    <span class="hint-key">Enter</span> 发送
+                    <span class="hint-sep">·</span>
+                    <span class="hint-key">Shift + Enter</span> 换行
+                  </div>
+                  <div class="composer-buttons">
+                    <button class="stop-btn" id="stop-btn" type="button" hidden>
+                      <span data-icon="stop"></span>
+                      <span>停止</span>
+                    </button>
+                    <button class="send-btn" id="send-btn" type="button" aria-label="发送消息" title="发送">
+                      <span data-icon="arrow-up"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="composer-footnote">内容由 AI 生成，关键数据请核对口径与来源</div>
+            </div>
+          </section>
+
+          <section class="data-view" id="data-view" hidden aria-label="数据资产">
+            <div class="data-view-root" id="data-view-root"></div>
+          </section>
+        </main>
+
+        <aside class="right-panel" id="right-panel" aria-label="上下文面板">
+          <div class="right-panel-head">
+            <div class="rp-tabs" role="tablist">
+              <button class="rp-tab active" data-rp-tab="overview" role="tab" type="button">概览</button>
+              <button class="rp-tab" data-rp-tab="artifacts" role="tab" type="button">产出 <span class="tab-count" id="artifact-count">0</span></button>
+              <button class="rp-tab" data-rp-tab="data" role="tab" type="button">数据</button>
+            </div>
+            <button class="icon-btn xs" id="right-panel-close-btn" type="button" title="关闭面板" aria-label="关闭面板"></button>
+          </div>
+          <div class="right-panel-body" id="right-panel-body"></div>
+        </aside>
+      </div>
+    </div>
+    <div class="right-panel-backdrop" id="right-panel-backdrop"></div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <div class="modal-root" id="modal-root"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

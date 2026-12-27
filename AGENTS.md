@@ -3,7 +3,7 @@
 面向 AI 编码助手与新成员的「项目事实表」。只记录从代码里不易快速看出的信息；
 与代码冲突时以代码为准，并顺手更新本表。
 
-## 时间敏感事实（最后核对：2026-12-26）
+## 时间敏感事实（最后核对：2026-12-27）
 
 | 项目 | 当前值 | 备注 |
 |---|---|---|
@@ -12,7 +12,8 @@
 | 配置 | `config/development.yaml` + `.env` | `${VAR}` 未设置时为空串；`${VAR:-default}` 可给默认值；`tools.mcp_servers` 中 `enabled: true` 的服务器在 Agent 初始化时连接（有超时，失败不阻断启动）；`data:` 段配置外部数据源/目录/预算，`mcp_server:` 段配置数据 MCP 服务端 |
 | Lint | `ruff check src evals tests` → 0 错误 | 规则集 E/F/I/N/W/UP/B/C4/SIM，行宽 100；`cli/main.py`、`server/app.py` 对 B008 豁免 |
 | 类型检查 | `mypy src` 约 247 个历史错误 | 目标是「不新增」，不是清零 |
-| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 273 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层）；主循环测试用 `tests/test_loop_guards.py` 的脚本化 LLM harness，不要走 `Agent.initialize()` |
+| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 285 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层）；主循环测试用 `tests/test_loop_guards.py` 的脚本化 LLM harness，不要走 `Agent.initialize()`；Web API 测试在 `tests/test_web_server.py`（脚本化 FakeAgent，不触发真实 LLM/Chroma） |
+| Web 工作台 | `python web_entry.py`（需设置 `WEB_UI_PASSWORD`） | `/`、`/app`、`/chat` 返回 `web/index.html` 工作台，`/login` 为登录页；无构建链，原生 ES Modules + 自研安全 Markdown 渲染；Web 会话 ID 以 `web-` 开头，日志写入 `sessions/web-*.jsonl`，上下文快照在 `sessions/handoffs/`；`POST /api/chat/stream` 为主流式入口（`GET` 旧入口保留），`POST /api/chat/permission` 应答 `permission_request`；会话历史 `/api/sessions*`；数据资产 `/api/data/*`（浏览 + 候选关系确认/拒绝，写入 `confirmed_by=web`）；其他模块复用 `server/files.py`、`session_store.py`、`data_views.py` |
 | 评测 | `PYTHONPATH=src python evals/run.py --suite regression --k 1`；`--check-golden` | regression 需要真实模型 Key；`--check-golden` 只跑 data_qa 黄金集 SQL 校验，无需 Key；pass^k 语义，基线在 `evals/baseline.json`；`--suite data_qa` 每次会在临时目录自动 survey 金标库、确认外键、写入 gmv 指标并放行 ASK 权限（模型走 `data_plan_and_execute` 或 `run_readonly_sql` 都算通过 tool_selection） |
 | CI | `.github/workflows/ci.yml` | test → build；`eval-gate` 仅在配置 `EVAL_MODEL_API_KEY` 时运行 |
 

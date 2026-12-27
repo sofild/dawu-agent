@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import os
-import re
 import time
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,7 +26,26 @@ from dawu_agent.core.events import (
     AgentEvent,
     ToolResultEvent,
 )
+from dawu_agent.core.handoff import resume_from_handoff, save_agent_handoff
 from dawu_agent.observability.telemetry import TelemetryManager
+from dawu_agent.server.data_views import (
+    build_overview,
+    get_source_tables,
+    get_table_detail,
+    list_relationships,
+    update_relationship,
+)
+from dawu_agent.server.files import (
+    extract_file_paths,
+    get_download_roots,
+    is_under_download_roots,
+    scan_new_files,
+)
+from dawu_agent.server.session_store import (
+    WEB_SESSION_PREFIX,
+    SessionStore,
+    is_valid_session_id,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -36,10 +56,29 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
 
 
+class ChatStreamRequest(BaseModel):
+    message: str
+    session_id: str | None = None
+
+
 class ChatResponse(BaseModel):
     response: str
     session_id: str
     tokens_used: int = 0
+
+
+class ClearRequest(BaseModel):
+    session_id: str | None = None
+
+
+class PermissionResponseRequest(BaseModel):
+    session_id: str
+    tool_use_id: str | None = None
+    approved: bool
+
+
+class RelationshipUpdateRequest(BaseModel):
+    status: str
 
 
 class HealthResponse(BaseModel):
@@ -100,13 +139,6 @@ class SessionManager:
 # ---------------------------------------------------------------------------
 # Event serialization helpers
 # ---------------------------------------------------------------------------
-_FILE_PATH_RE = re.compile(
-    r"(?:saved to|saved as|written to|report saved to|chart saved to"
-    r"|file written successfully)\s*[:：]\s*(.+?)(?:\n|$)",
-    re.IGNORECASE,
-)
-
-
 def _event_to_dict(event: AgentEvent) -> dict[str, Any]:
     """Convert an AgentEvent dataclass to a JSON-serializable dict."""
     result: dict[str, Any] = {"type": event.type, "timestamp": event.timestamp}
@@ -134,90 +166,6 @@ def _event_to_dict(event: AgentEvent) -> dict[str, Any]:
     return result
 
 
-def _extract_file_paths(text: str, project_root: Path) -> list[str]:
-    """Extract file paths from tool result text and make them relative."""
-    paths: list[str] = []
-    for match in _FILE_PATH_RE.finditer(text):
-        path = match.group(1).strip().strip("'\"`")
-        if not path:
-            continue
-        # Normalize Windows backslashes.
-        path = path.replace("\\", "/")
-        # If an absolute/Windows path is given, try to make it project-relative.
-        p = Path(path)
-        if p.is_absolute():
-            try:
-                rel = p.resolve().relative_to(project_root.resolve())
-                path = _normalize_path(str(rel))
-            except ValueError:
-                # Path is outside project root; keep as-is and let security check filter it.
-                pass
-        paths.append(path)
-    return paths
-
-
-def _normalize_path(path: str) -> str:
-    return path.replace("\\", "/")
-
-
-# ---------------------------------------------------------------------------
-# File scanner for report/download discovery
-# ---------------------------------------------------------------------------
-_DOWNLOAD_ROOT_NAMES = ("reports", "workspace", "sessions")
-
-
-def _get_download_roots(project_root: Path) -> list[Path]:
-    roots: list[Path] = []
-    for name in _DOWNLOAD_ROOT_NAMES:
-        p = project_root / name
-        if p.exists():
-            roots.append(p.resolve())
-    return roots
-
-
-def _is_under_download_roots(target: Path, roots: list[Path]) -> bool:
-    resolved = target.resolve()
-    for root in roots:
-        try:
-            resolved.relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False
-
-
-def _scan_new_files(
-    roots: list[Path], session_start: float, seen: set[str], project_root: Path
-) -> list[dict[str, str]]:
-    """Scan allowed directories for files newer than session_start."""
-    new_files: list[dict[str, str]] = []
-    for root in roots:
-        if not root.exists():
-            continue
-        for f in root.rglob("*"):
-            if not f.is_file():
-                continue
-            try:
-                mtime = f.stat().st_mtime
-            except OSError:
-                continue
-            key = str(f.resolve())
-            if mtime > session_start and key not in seen:
-                seen.add(key)
-                try:
-                    rel = f.resolve().relative_to(project_root.resolve())
-                    path_str = _normalize_path(str(rel))
-                except ValueError:
-                    path_str = _normalize_path(str(f))
-                new_files.append(
-                    {
-                        "path": path_str,
-                        "name": f.name,
-                    }
-                )
-    return new_files
-
-
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -227,7 +175,11 @@ def create_app(settings: Settings) -> FastAPI:
     session_manager = SessionManager(settings)
     agent_sessions: dict[str, Agent] = {}
     project_root = Path(".").resolve()
-    download_roots = _get_download_roots(project_root)
+    download_roots = get_download_roots(project_root)
+    sessions_root = project_root / "sessions"
+    handoffs_dir = sessions_root / "handoffs"
+    session_store = SessionStore(sessions_root, project_root, handoff_dir=handoffs_dir)
+    data_state: dict[str, Any] = {"subsystem": None}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -291,7 +243,7 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/chat", response_model=ChatResponse)
     async def chat(request: ChatRequest) -> ChatResponse:
-        # TODO: Integrate with Agent core
+        # Legacy echo endpoint kept for compatibility with early integrations.
         return ChatResponse(
             response=f"Echo: {request.message}",
             session_id=request.session_id or "new-session",
@@ -304,37 +256,63 @@ def create_app(settings: Settings) -> FastAPI:
         return generate_latest()
 
     # -----------------------------------------------------------------------
-    # Chat streaming (SSE)
+    # Agent / session helpers
     # -----------------------------------------------------------------------
+    def _resolve_session_id(session_id: str | None) -> str:
+        if session_id is None or not session_id.strip():
+            return f"{WEB_SESSION_PREFIX}{uuid.uuid4().hex}"
+        cleaned = session_id.strip()
+        if not is_valid_session_id(cleaned):
+            raise HTTPException(status_code=400, detail="Invalid session id")
+        return cleaned
+
     async def _ensure_agent(web_session_id: str) -> Agent:
+        if not is_valid_session_id(web_session_id):
+            raise HTTPException(status_code=400, detail="Invalid session id")
         agent = agent_sessions.get(web_session_id)
         if agent is None:
             agent = Agent(settings=settings, telemetry=telemetry)
-            await agent.initialize()
+            await agent.initialize(session_id=web_session_id)
+            handoff_file = handoffs_dir / f"{web_session_id}.handoff.json"
+            if handoff_file.exists():
+                try:
+                    await resume_from_handoff(
+                        agent, web_session_id, handoff_dir=str(handoffs_dir)
+                    )
+                except Exception as e:  # noqa: BLE001 - a bad snapshot must not block the chat
+                    telemetry.logger.warning(
+                        "server.handoff_restore_failed",
+                        session_id=web_session_id,
+                        error=str(e),
+                    )
+            agent.set_permission_responder(None, timeout_seconds=300.0)
             agent_sessions[web_session_id] = agent
         return agent
 
     async def _chat_stream_generator(
         web_session_id: str, message: str
     ) -> AsyncGenerator[str, None]:
-        agent = await _ensure_agent(web_session_id)
         session_start = time.time()
         seen_files: set[str] = set()
         loop = asyncio.get_running_loop()
+        agent: Agent | None = None
+        event_stream: Any = None
 
         # Initial scan to ignore pre-existing files.
-        _scan_new_files(download_roots, session_start, seen_files, project_root)
+        scan_new_files(download_roots, session_start, seen_files, project_root)
 
         try:
-            async for event in agent.run_stream(message, continue_session=True):
+            agent = await _ensure_agent(web_session_id)
+            event_stream = agent.run_stream(message, continue_session=True)
+            async for event in event_stream:
                 event_dict = _event_to_dict(event)
                 yield f"data: {json.dumps(event_dict, ensure_ascii=False)}\n\n"
 
                 # Detect files announced in tool results.
                 if isinstance(event, ToolResultEvent):
-                    for path in _extract_file_paths(event.content or "", project_root):
+                    for path in extract_file_paths(event.content or "", project_root):
                         full = (project_root / path).resolve()
-                        if _is_under_download_roots(full, download_roots):
+                        if is_under_download_roots(full, download_roots):
                             key = str(full)
                             if key not in seen_files:
                                 seen_files.add(key)
@@ -347,14 +325,14 @@ def create_app(settings: Settings) -> FastAPI:
 
                 # Opportunistic directory scan between events.
                 new_files = await loop.run_in_executor(
-                    None, _scan_new_files, download_roots, session_start, seen_files, project_root
+                    None, scan_new_files, download_roots, session_start, seen_files, project_root
                 )
                 for f in new_files:
                     yield f"data: {json.dumps({'type': 'file_ready', **f}, ensure_ascii=False)}\n\n"
 
             # Final directory scan after the stream ends.
             new_files = await loop.run_in_executor(
-                None, _scan_new_files, download_roots, session_start, seen_files, project_root
+                None, scan_new_files, download_roots, session_start, seen_files, project_root
             )
             for f in new_files:
                 yield f"data: {json.dumps({'type': 'file_ready', **f}, ensure_ascii=False)}\n\n"
@@ -363,43 +341,230 @@ def create_app(settings: Settings) -> FastAPI:
             telemetry.logger.error("server.stream_error", error=str(e))
             payload = {"type": "error", "error_type": "stream_error", "detail": str(e)}
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            # Client aborts close the outer generator without draining the
+            # agent's generator; close it explicitly so its `finally` resets
+            # the RUNNING state before the next message arrives.
+            if event_stream is not None:
+                aclose = getattr(event_stream, "aclose", None)
+                if aclose is not None:
+                    with contextlib.suppress(Exception):
+                        await aclose()
+            if agent is not None:
+                with contextlib.suppress(Exception):
+                    agent.respond_permission(False)
+                try:
+                    if getattr(agent, "_state", None) is not None:
+                        save_agent_handoff(agent, web_session_id, str(handoffs_dir))
+                except Exception as e:  # noqa: BLE001 - snapshot is best-effort
+                    telemetry.logger.warning(
+                        "server.handoff_save_failed",
+                        session_id=web_session_id,
+                        error=str(e),
+                    )
 
-    @app.get("/api/chat/stream")
-    async def chat_stream(
-        request: Request,
-        message: str,
-        session_id: str | None = None,
-        user: dict[str, Any] = Depends(require_auth),
-    ) -> StreamingResponse:
-        if not message.strip():
-            raise HTTPException(status_code=400, detail="Message cannot be empty")
-
-        web_session_id = session_id or user.get("sid")
-        if not web_session_id:
-            # Generate a deterministic ID for this browser session if missing.
-            web_session_id = request.cookies.get(SessionManager.COOKIE_NAME, "")[:16]
-
+    def _sse_response(web_session_id: str, message: str) -> StreamingResponse:
         return StreamingResponse(
             _chat_stream_generator(web_session_id, message),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
+                "X-Session-Id": web_session_id,
             },
         )
 
-    @app.post("/api/chat/clear")
-    async def chat_clear(
-        request: Request,
+    # -----------------------------------------------------------------------
+    # Chat streaming (SSE)
+    # -----------------------------------------------------------------------
+    @app.post("/api/chat/stream")
+    async def chat_stream_post(
+        payload: ChatStreamRequest,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> StreamingResponse:
+        message = payload.message.strip()
+        if not message:
+            raise HTTPException(status_code=400, detail="Message cannot be empty")
+        web_session_id = _resolve_session_id(payload.session_id)
+        return _sse_response(web_session_id, message)
+
+    @app.get("/api/chat/stream")
+    async def chat_stream_legacy(
+        message: str,
         session_id: str | None = None,
         user: dict[str, Any] = Depends(require_auth),
+    ) -> StreamingResponse:
+        if not message.strip():
+            raise HTTPException(status_code=400, detail="Message cannot be empty")
+        web_session_id = _resolve_session_id(session_id)
+        return _sse_response(web_session_id, message)
+
+    @app.post("/api/chat/permission")
+    async def chat_permission(
+        payload: PermissionResponseRequest,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not is_valid_session_id(payload.session_id):
+            raise HTTPException(status_code=400, detail="Invalid session id")
+        agent = agent_sessions.get(payload.session_id)
+        if agent is None:
+            raise HTTPException(status_code=404, detail="Session not running")
+        answered = agent.respond_permission(payload.approved, payload.tool_use_id)
+        if not answered:
+            raise HTTPException(status_code=409, detail="No matching pending permission request")
+        return {
+            "ok": True,
+            "approved": payload.approved,
+            "tool_use_id": payload.tool_use_id,
+        }
+
+    @app.post("/api/chat/clear")
+    async def chat_clear(
+        session_id: str | None = None,
+        payload: ClearRequest | None = None,
+        user: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, str]:
-        cookie_fallback = request.cookies.get(SessionManager.COOKIE_NAME, "")[:16]
-        web_session_id = session_id or user.get("sid") or cookie_fallback
-        agent = agent_sessions.pop(web_session_id, None)
-        if agent:
-            await agent.shutdown()
+        target = session_id or (payload.session_id if payload else None)
+        if target:
+            if not is_valid_session_id(target):
+                raise HTTPException(status_code=400, detail="Invalid session id")
+            agent = agent_sessions.pop(target, None)
+            if agent:
+                try:
+                    await agent.shutdown()
+                except Exception as e:  # noqa: BLE001 - clearing must still succeed
+                    telemetry.logger.warning("server.agent_shutdown_failed", error=str(e))
         return {"message": "Session cleared"}
+
+    # -----------------------------------------------------------------------
+    # Session history / replay
+    # -----------------------------------------------------------------------
+    @app.get("/api/sessions")
+    async def list_sessions(
+        limit: int = 50,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 100))
+        return {"sessions": session_store.list_sessions(limit=safe_limit)}
+
+    @app.get("/api/sessions/{session_id}")
+    async def get_session(
+        session_id: str,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not is_valid_session_id(session_id):
+            raise HTTPException(status_code=400, detail="Invalid session id")
+        data = session_store.get_session(session_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return data
+
+    # -----------------------------------------------------------------------
+    # Agent runtime info
+    # -----------------------------------------------------------------------
+    @app.get("/api/agent/info")
+    async def agent_info(
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        skills: list[dict[str, Any]] = []
+        try:
+            from dawu_agent.tools.skill_loader import SkillLoader
+
+            for definition in SkillLoader(project_root / "skills").discover():
+                skills.append(
+                    {
+                        "name": definition.name,
+                        "description": definition.description,
+                        "triggers": definition.triggers[:12],
+                    }
+                )
+        except Exception as e:  # noqa: BLE001 - info endpoint stays available
+            telemetry.logger.warning("server.skills_discovery_failed", error=str(e))
+        return {
+            "name": settings.agent.name,
+            "description": settings.agent.description,
+            "model": settings.llm.default.name or settings.llm.model,
+            "permission_mode": settings.permissions.default_mode,
+            "features": {
+                "multi_agent": bool(settings.enable_multi_agent),
+                "vector_memory": bool(settings.enable_vector_memory),
+                "sandbox": bool(settings.enable_sandbox),
+                "audit_log": bool(settings.enable_audit_log),
+            },
+            "skills": skills,
+        }
+
+    # -----------------------------------------------------------------------
+    # Data assets (catalog / semantic layer / ledger)
+    # -----------------------------------------------------------------------
+    def _get_data_subsystem() -> Any:
+        cached = data_state.get("subsystem")
+        if cached is not None:
+            return cached
+        try:
+            from dawu_agent.data.context import DataSubsystem
+
+            subsystem = DataSubsystem.from_settings(settings)
+        except Exception as e:  # noqa: BLE001 - surface a clear 503
+            telemetry.logger.error("server.data_subsystem_unavailable", error=str(e))
+            raise HTTPException(
+                status_code=503, detail="Data subsystem is not available"
+            ) from e
+        data_state["subsystem"] = subsystem
+        return subsystem
+
+    @app.get("/api/data/overview")
+    async def data_overview(
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return build_overview(_get_data_subsystem(), settings)
+
+    @app.get("/api/data/sources/{source}/tables")
+    async def data_source_tables(
+        source: str,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        tables = get_source_tables(_get_data_subsystem(), source)
+        if tables is None:
+            raise HTTPException(status_code=404, detail="Data source not found")
+        return {"source": source, "tables": tables}
+
+    @app.get("/api/data/table")
+    async def data_table_detail(
+        source: str,
+        table: str,
+        schema: str = "",
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        detail = get_table_detail(_get_data_subsystem(), source, schema, table)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Table not found")
+        return detail
+
+    @app.get("/api/data/relationships")
+    async def data_relationships(
+        status: str = "",
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        try:
+            relationships = list_relationships(_get_data_subsystem(), status)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": status, "relationships": relationships}
+
+    @app.post("/api/data/relationships/{rel_id}")
+    async def data_relationship_update(
+        rel_id: int,
+        payload: RelationshipUpdateRequest,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        try:
+            updated = update_relationship(_get_data_subsystem(), rel_id, payload.status)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        if not updated:
+            raise HTTPException(status_code=404, detail="Relationship not found")
+        return {"id": rel_id, "status": payload.status}
 
     # -----------------------------------------------------------------------
     # File download
@@ -410,7 +575,7 @@ def create_app(settings: Settings) -> FastAPI:
         user: dict[str, Any] = Depends(require_auth),
     ) -> FileResponse:
         target = project_root / path
-        if not _is_under_download_roots(target, download_roots):
+        if not is_under_download_roots(target, download_roots):
             raise HTTPException(status_code=403, detail="Access denied")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")

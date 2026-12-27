@@ -15,8 +15,8 @@ import argparse
 from pathlib import Path
 
 import uvicorn
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from dawu_agent.config.loader import ConfigLoader
 from dawu_agent.server.app import create_app
@@ -38,15 +38,19 @@ def main() -> None:
     # Explicit page routes must be registered before the catch-all static mount.
     @app.get("/")
     async def root() -> FileResponse:
-        return FileResponse(web_dir / "login.html")
+        return FileResponse(web_dir / "index.html")
+
+    @app.get("/app")
+    async def app_page() -> FileResponse:
+        return FileResponse(web_dir / "index.html")
+
+    @app.get("/chat")
+    async def chat_page() -> FileResponse:
+        return FileResponse(web_dir / "index.html")
 
     @app.get("/login")
     async def login_page() -> FileResponse:
         return FileResponse(web_dir / "login.html")
-
-    @app.get("/chat")
-    async def chat_page() -> FileResponse:
-        return FileResponse(web_dir / "chat.html")
 
     app.mount("/", StaticFiles(directory=web_dir), name="static")
 

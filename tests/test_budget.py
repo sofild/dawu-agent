@@ -65,10 +65,11 @@ class TestAgentBudgetWiring:
 
         return Agent(settings=Settings(), telemetry=TelemetryManager(Settings()))
 
-    def test_default_budget_only_enforces_turns(self, agent):
+    def test_default_budget_has_no_session_caps(self, agent):
+        # 未配置 agent.budget 时不设会话级上限；轮次上限由 state.max_turns 按单次消息执行。
         budget = agent._build_budget()
         assert budget.usage.tokens_budget == 0
-        assert budget.usage.turns_budget == agent.settings.agent.max_turns
+        assert budget.usage.turns_budget == 0
 
     def test_explicit_budget_from_settings(self, agent):
         agent.settings.agent.budget = {

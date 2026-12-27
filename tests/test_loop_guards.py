@@ -220,3 +220,32 @@ def test_tool_result_ok_carries_no_error_so_the_verifier_passes():
     result = ToolResult.ok({"rows": [1]})
     assert result.error is None
     assert DefaultVerifierCheck().check(TOOL, {}, result).passed
+
+
+class TestPerMessageTurnLimit:
+    async def test_turn_limit_does_not_accumulate_across_user_messages(self):
+        # 同一次会话里的多轮用户输入，共享同一段对话历史，但轮次上限按单次输入重置。
+        agent, llm = make_agent([tool_step(), Step("第一轮"), tool_step(), Step("第二轮")])
+        agent.settings.agent.max_turns = 2
+        agent._state.max_turns = 2
+        agent._budget = agent._build_budget()
+
+        first = await run(agent, QUERY)
+        assert final_text(first) == "第一轮"
+
+        second = [e async for e in agent.run_stream(QUERY, continue_session=True)]
+        assert final_text(second) == "第二轮"
+        assert llm.calls == 4
+
+    async def test_continuation_after_max_turns_gets_a_fresh_allowance(self):
+        agent, llm = make_agent([tool_step(), Step("完成了")])
+        agent.settings.agent.max_turns = 1
+        agent._state.max_turns = 1
+        agent._budget = agent._build_budget()
+
+        first = await run(agent, QUERY)
+        assert "max_turns_reached" in final_text(first)
+
+        second = [e async for e in agent.run_stream("继续", continue_session=True)]
+        assert final_text(second) == "完成了"
+        assert llm.calls == 2

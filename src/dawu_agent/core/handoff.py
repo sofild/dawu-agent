@@ -222,7 +222,38 @@ class HandoffManager:
         return removed
 
 
-# ── Resume helper ──────────────────────────────────────────────────
+# ── Save / resume helpers ──────────────────────────────────────────
+
+
+def save_agent_handoff(
+    agent: Any,
+    session_id: str,
+    handoff_dir: str = "handoffs",
+) -> Path:
+    """Snapshot an initialized agent's context so a host can resume it later.
+
+    Mirrors :func:`resume_from_handoff`: the same ``state`` / ``budget`` fields
+    are captured so a restarted process can pick the conversation up without
+    replaying every tool call.  Hosts should call this after a turn finishes.
+    """
+    state: AgentRunState = agent._state
+    budget = getattr(agent, "_budget", None)
+    handoff = HandoffFile(
+        session_id=session_id,
+        created_at=time.time(),
+        messages=list(state.messages),
+        turn_number=state.turn_number,
+        max_turns=state.max_turns,
+        session_started_at=state.session_started_at,
+        session_timeout_seconds=state.session_timeout_seconds,
+        budget_tokens_used=int(getattr(budget, "_tokens_used", 0) or 0),
+        budget_cost_used=float(getattr(budget, "_cost_used", 0.0) or 0.0),
+        budget_turns_used=int(getattr(budget, "_turns_used", 0) or 0),
+        last_error_type=state.last_error_type,
+        consecutive_errors=state.consecutive_errors,
+        has_attempted_reactive_compact=state.has_attempted_reactive_compact,
+    )
+    return HandoffManager(handoff_dir=handoff_dir).save(handoff)
 
 
 async def resume_from_handoff(

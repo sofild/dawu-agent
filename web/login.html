@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>大悟智能体 · 登录</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f5bff'/%3E%3Cpath d='M9 8h14v3H9zm0 6h10v3H9zm0 6h14v3H9z' fill='white'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var theme = localStorage.getItem("dawu.theme");
+        if (theme === "dark" || theme === "light") {
+          document.documentElement.dataset.theme = theme;
+        }
+      } catch (error) {
+        /* storage unavailable */
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/css/base.css" />
+  <link rel="stylesheet" href="/css/workbench.css" />
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <section class="login-showcase" aria-hidden="true">
+      <div class="showcase-glow"></div>
+      <div class="showcase-brand">
+        <div class="brand-mark lg">大</div>
+        <span>大悟智能体</span>
+      </div>
+      <div class="showcase-copy">
+        <div class="showcase-eyebrow">ENTERPRISE DATA AGENT</div>
+        <h1>让每一次数据分析<br />都有迹可循。</h1>
+        <p>从数据探索、指标口径到报告交付，Agent 的推理过程、工具调用与关键决策全程可见、可控。</p>
+      </div>
+      <div class="showcase-points">
+        <div class="showcase-point">
+          <span class="point-icon" data-icon="sparkles"></span>
+          <div>
+            <strong>实时推理可视化</strong>
+            <span>推理文本、工具步骤与上下文压缩实时呈现</span>
+          </div>
+        </div>
+        <div class="showcase-point">
+          <span class="point-icon" data-icon="shield"></span>
+          <div>
+            <strong>敏感操作即时确认</strong>
+            <span>写入、执行与数据管理操作逐次授权</span>
+          </div>
+        </div>
+        <div class="showcase-point">
+          <span class="point-icon" data-icon="database"></span>
+          <div>
+            <strong>数据资产统一治理</strong>
+            <span>数据源、语义指标、关系与查询台账一处掌握</span>
+          </div>
+        </div>
+      </div>
+      <div class="showcase-foot">DAWU AGENT · WORKBENCH</div>
+    </section>
+
+    <section class="login-panel">
+      <div class="login-panel-inner">
+        <div class="mobile-brand">
+          <div class="brand-mark">大</div>
+          <span>大悟智能体</span>
+        </div>
+        <div class="login-heading">
+          <h2>欢迎回来</h2>
+          <p>输入访问密码以进入工作台</p>
+        </div>
+        <form id="login-form" novalidate>
+          <label class="field-label" for="password">访问密码</label>
+          <div class="password-field">
+            <span class="field-icon" data-icon="lock"></span>
+            <input
+              class="field-input"
+              type="password"
+              id="password"
+              name="password"
+              placeholder="请输入访问密码"
+              autocomplete="current-password"
+              required
+            />
+            <button class="field-action" type="button" id="toggle-password-btn" aria-label="显示密码"></button>
+          </div>
+          <div class="form-error" id="error-message" role="alert"></div>
+          <button class="primary-btn login-submit" type="submit" id="login-btn">
+            <span class="btn-label">进入工作台</span>
+          </button>
+        </form>
+        <div class="login-note">受保护的内部工作台 · 会话记录仅保存在本机</div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="/js/login.js"></script>
+</body>
+</html>
