@@ -12,7 +12,12 @@ from typing import Any
 from dawu_agent.config.loader import Settings
 from dawu_agent.core.agent import Agent
 from dawu_agent.core.budget import Budget, BudgetConfig
-from dawu_agent.core.events import ErrorEvent, FinalResponseEvent
+from dawu_agent.core.events import (
+    ErrorEvent,
+    FinalResponseEvent,
+    PermissionRequestEvent,
+    ToolResultEvent,
+)
 from dawu_agent.core.session import SessionEventLog
 from dawu_agent.core.state import AgentState
 from dawu_agent.core.verifier import DefaultVerifierCheck, Verifier
@@ -193,6 +198,35 @@ class TestFailedToolsGuard:
         assert final_text(events) == "结果如下"
         assert llm.calls == 2
         assert error_types(events) == []
+
+
+class TestSessionPermissions:
+    async def test_always_allow_skips_subsequent_prompts_for_same_tool(self):
+        agent, _ = make_agent([tool_step(), tool_step(), Step("完成")])
+        agent._permission_manager.add_rule(TOOL, Action.ASK)
+        agent.set_permission_responder(None, timeout_seconds=5)
+        events: list[Any] = []
+        async for event in agent.run_stream(QUERY):
+            events.append(event)
+            if isinstance(event, PermissionRequestEvent):
+                assert agent.respond_permission(
+                    True, tool_use_id=event.tool_use_id, always_allow=True
+                )
+        requests = [e for e in events if isinstance(e, PermissionRequestEvent)]
+        assert len(requests) == 1
+        results = [e for e in events if isinstance(e, ToolResultEvent)]
+        assert len(results) == 2
+        assert not any(result.is_error for result in results)
+        assert final_text(events) == "完成"
+
+    def test_session_allow_does_not_override_deny(self):
+        agent, _ = make_agent([])
+        agent._permission_manager.add_rule(TOOL, Action.ASK)
+        agent._session_allowed_tools.add(TOOL)
+        tc = ToolCall(id="call-1", name=TOOL, arguments={})
+        assert agent._check_tool_permission(tc).action == Action.ALLOW
+        agent._permission_manager.add_rule(TOOL, Action.DENY)
+        assert agent._check_tool_permission(tc).action == Action.DENY
 
 
 class TestGuardLifecycle:

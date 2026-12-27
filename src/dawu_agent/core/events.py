@@ -102,7 +102,8 @@ class PermissionRequestEvent(AgentEvent):
     """A tool call is waiting for the user's approval (ASK decision).
 
     Consumers answer through ``Agent.respond_permission(approved=...)`` using
-    ``tool_use_id``; without an answer the agent denies the call after the
+    ``tool_use_id``; ``always_allow=True`` remembers the tool for the rest of
+    the session. Without an answer the agent denies the call after the
     permission timeout (deny wins over allow).
     """
 

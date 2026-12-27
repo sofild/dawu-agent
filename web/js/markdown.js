@@ -25,6 +25,55 @@ export function renderCodeBlock(code, language = "", preEscaped = false) {
   `;
 }
 
+const ECHARTS_LANGUAGES = new Set(["echarts", "echart", "echarts-json"]);
+
+function renderEChartsBlock(escapedCode, { closed = true, streaming = false } = {}) {
+  if (streaming) {
+    return `
+      <div class="echarts-card is-loading" data-echarts-card data-echarts-state="pending">
+        <div class="echarts-head">
+          <div class="echarts-heading">
+            <span class="echarts-label">${icon("activity", 13)}<span>图表</span></span>
+            <span class="echarts-title">正在生成…</span>
+          </div>
+        </div>
+        <div class="echarts-status">正在生成图表配置…</div>
+      </div>
+    `;
+  }
+  if (!closed) {
+    return `
+      <div class="echarts-card is-error" data-echarts-card data-echarts-state="error">
+        <div class="echarts-head">
+          <div class="echarts-heading">
+            <span class="echarts-label">${icon("activity", 13)}<span>图表</span></span>
+            <span class="echarts-title">配置不完整</span>
+          </div>
+        </div>
+        <div class="echarts-status is-error">图表配置未闭合，已按代码展示</div>
+        ${renderCodeBlock(escapedCode, "echarts", true)}
+      </div>
+    `;
+  }
+  return `
+    <div class="echarts-card" data-echarts-card>
+      <div class="echarts-head">
+        <div class="echarts-heading">
+          <span class="echarts-label">${icon("activity", 13)}<span>图表</span></span>
+          <span class="echarts-title" data-echarts-title></span>
+        </div>
+        <div class="echarts-actions">
+          <button class="echarts-btn" type="button" data-echarts-copy>${icon("copy", 12)}<span>复制配置</span></button>
+          <button class="echarts-btn" type="button" data-echarts-toggle aria-expanded="false">${icon("chevron-down", 12)}<span>查看配置</span></button>
+        </div>
+      </div>
+      <div class="echarts-canvas" data-echarts-canvas role="img" aria-label="ECharts 图表"></div>
+      <div class="echarts-status" data-echarts-status>正在渲染图表…</div>
+      <pre class="echarts-config" data-echarts-config hidden>${escapedCode}</pre>
+    </div>
+  `;
+}
+
 function tokenizeInline(text) {
   const tokens = [];
   let output = text.replace(/`([^`\n]+)`/g, (_match, code) => {
@@ -100,9 +149,10 @@ function renderList(lines) {
   return `<${tag}${start}>${items.map((item) => `<li>${tokenizeInline(item)}</li>`).join("")}</${tag}>`;
 }
 
-function renderBlocks(escaped) {
+function renderBlocks(escaped, options = {}) {
   const lines = escaped.split("\n");
   const html = [];
+  const streaming = Boolean(options.streaming);
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -122,8 +172,13 @@ function renderBlocks(escaped) {
         code.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1;
-      html.push(renderCodeBlock(code.join("\n"), language, true));
+      const closed = i < lines.length;
+      if (closed) i += 1;
+      if (ECHARTS_LANGUAGES.has(language.toLowerCase())) {
+        html.push(renderEChartsBlock(code.join("\n"), { closed, streaming }));
+      } else {
+        html.push(renderCodeBlock(code.join("\n"), language, true));
+      }
       continue;
     }
 
@@ -147,7 +202,7 @@ function renderBlocks(escaped) {
         quoteLines.push(lines[i].replace(/^>\s?/, ""));
         i += 1;
       }
-      html.push(`<blockquote>${renderBlocks(quoteLines.join("\n"))}</blockquote>`);
+      html.push(`<blockquote>${renderBlocks(quoteLines.join("\n"), options)}</blockquote>`);
       continue;
     }
 
@@ -194,11 +249,11 @@ function renderBlocks(escaped) {
   return html.join("\n");
 }
 
-export function renderMarkdown(text) {
+export function renderMarkdown(text, options = {}) {
   if (text === null || text === undefined) return "";
   const raw = String(text).replace(/\r\n/g, "\n");
   if (!raw.trim()) return "";
-  return `<div class="md">${renderBlocks(escapeHtml(raw))}</div>`;
+  return `<div class="md">${renderBlocks(escapeHtml(raw), options)}</div>`;
 }
 
 export function summarizeToolInput(input) {

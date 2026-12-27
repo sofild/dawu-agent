@@ -14,6 +14,7 @@ import {
   respondPermission,
   streamChat,
 } from "./api.js";
+import { refreshCharts } from "./charts.js";
 import { DataView } from "./data-view.js";
 import { Transcript } from "./transcript.js";
 import {
@@ -137,6 +138,7 @@ function applyTheme(theme) {
     if (iconWrap) iconWrap.innerHTML = icon(resolved === "dark" ? "sun" : "moon", 15);
     if (label) label.textContent = resolved === "dark" ? "浅色模式" : "深色模式";
   }
+  refreshCharts(document);
 }
 
 function initTheme() {
@@ -973,9 +975,14 @@ function bindUi() {
    --------------------------------------------------------------------------- */
 const transcript = new Transcript(els.chatThread, els.chatScroll, {
   onStatus: handleTranscriptStatus,
-  onPermission: async (toolUseId, approved) => {
-    await respondPermission(state.activeSessionId, toolUseId, approved);
-    toast(approved ? "已允许本次操作" : "已拒绝本次操作", approved ? "success" : "info", 1800);
+  onPermission: async (toolUseId, approved, alwaysAllow) => {
+    await respondPermission(state.activeSessionId, toolUseId, approved, alwaysAllow);
+    const message = !approved
+      ? "已拒绝本次操作"
+      : alwaysAllow
+        ? "本会话内将不再询问该工具"
+        : "已允许本次操作";
+    toast(message, approved ? "success" : "info", 1800);
   },
   onArtifactsChange: (artifacts) => {
     state.artifacts = artifacts;

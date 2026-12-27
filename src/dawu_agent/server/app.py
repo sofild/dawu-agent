@@ -75,6 +75,7 @@ class PermissionResponseRequest(BaseModel):
     session_id: str
     tool_use_id: str | None = None
     approved: bool
+    always_allow: bool = False
 
 
 class RelationshipUpdateRequest(BaseModel):
@@ -409,13 +410,18 @@ def create_app(settings: Settings) -> FastAPI:
         agent = agent_sessions.get(payload.session_id)
         if agent is None:
             raise HTTPException(status_code=404, detail="Session not running")
-        answered = agent.respond_permission(payload.approved, payload.tool_use_id)
+        answered = agent.respond_permission(
+            payload.approved,
+            payload.tool_use_id,
+            always_allow=payload.always_allow,
+        )
         if not answered:
             raise HTTPException(status_code=409, detail="No matching pending permission request")
         return {
             "ok": True,
             "approved": payload.approved,
             "tool_use_id": payload.tool_use_id,
+            "always_allow": payload.always_allow,
         }
 
     @app.post("/api/chat/clear")

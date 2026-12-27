@@ -56,7 +56,7 @@ class FakeAgent:
         self.telemetry = telemetry
         self.session_id = None
         self.permission_timeout = None
-        self.responded: list[tuple[bool, str | None]] = []
+        self.responded: list[tuple[bool, str | None, bool]] = []
         FakeAgent.instances.append(self)
 
     async def initialize(self, *, session_id=None):
@@ -65,8 +65,8 @@ class FakeAgent:
     def set_permission_responder(self, responder, timeout_seconds=0.0):
         self.permission_timeout = timeout_seconds
 
-    def respond_permission(self, approved, tool_use_id=None):
-        self.responded.append((approved, tool_use_id))
+    def respond_permission(self, approved, tool_use_id=None, *, always_allow=False):
+        self.responded.append((approved, tool_use_id, always_allow))
         return False
 
     async def run_stream(self, message, *, continue_session=False):
@@ -132,7 +132,7 @@ class FakePermissionAgent(FakeAgent):
         )
         yield FinalResponseEvent(text="done")
 
-    def respond_permission(self, approved, tool_use_id=None):
+    def respond_permission(self, approved, tool_use_id=None, *, always_allow=False):
         if self._answered or self._decision is None or self._decision.done():
             return False
         if tool_use_id is not None and tool_use_id != "call-perm-1":
@@ -140,7 +140,7 @@ class FakePermissionAgent(FakeAgent):
         self._answered = True
         self._last_answer = approved
         self._decision.set_result(approved)
-        self.responded.append((approved, tool_use_id))
+        self.responded.append((approved, tool_use_id, always_allow))
         return True
 
 
@@ -340,9 +340,12 @@ class TestChatStreaming:
                     "session_id": "web-perm-001",
                     "tool_use_id": "call-perm-1",
                     "approved": approved,
+                    "always_allow": approved,
                 },
             )
             assert answer.status_code == 200
+            assert answer.json()["always_allow"] is approved
+            assert agent.responded[-1] == (approved, "call-perm-1", approved)
             response = await asyncio.wait_for(stream_task, timeout=5)
             assert response.status_code == 200
             events = [

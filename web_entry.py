@@ -17,9 +17,21 @@ from pathlib import Path
 import uvicorn
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from dawu_agent.config.loader import ConfigLoader
 from dawu_agent.server.app import create_app
+
+# No build chain: make browsers revalidate with ETag/Last-Modified on every
+# load, otherwise a stale cached api.js/app.js can silently mask UI updates.
+_NO_CACHE = {"Cache-Control": "no-cache"}
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def main() -> None:
@@ -38,21 +50,21 @@ def main() -> None:
     # Explicit page routes must be registered before the catch-all static mount.
     @app.get("/")
     async def root() -> FileResponse:
-        return FileResponse(web_dir / "index.html")
+        return FileResponse(web_dir / "index.html", headers=_NO_CACHE)
 
     @app.get("/app")
     async def app_page() -> FileResponse:
-        return FileResponse(web_dir / "index.html")
+        return FileResponse(web_dir / "index.html", headers=_NO_CACHE)
 
     @app.get("/chat")
     async def chat_page() -> FileResponse:
-        return FileResponse(web_dir / "index.html")
+        return FileResponse(web_dir / "index.html", headers=_NO_CACHE)
 
     @app.get("/login")
     async def login_page() -> FileResponse:
-        return FileResponse(web_dir / "login.html")
+        return FileResponse(web_dir / "login.html", headers=_NO_CACHE)
 
-    app.mount("/", StaticFiles(directory=web_dir), name="static")
+    app.mount("/", _NoCacheStaticFiles(directory=web_dir), name="static")
 
     print(f"Starting Dawu Agent Web UI on http://{args.host}:{args.port}")
     uvicorn.run(app, host=args.host, port=args.port)

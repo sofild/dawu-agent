@@ -884,6 +884,131 @@
   color: var(--text);
 }
 
+.echarts-card {
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+
+.echarts-card[data-echarts-state="pending"] {
+  border-style: dashed;
+}
+
+.echarts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px 7px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-muted);
+}
+
+.echarts-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.echarts-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.echarts-label .icon {
+  color: var(--accent);
+}
+
+.echarts-title {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.echarts-title:empty {
+  display: none;
+}
+
+.echarts-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.echarts-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.echarts-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.echarts-canvas {
+  width: 100%;
+  height: clamp(240px, 42vh, 380px);
+}
+
+.echarts-status {
+  padding: 28px 12px;
+  color: var(--text-faint);
+  font-size: 12px;
+  text-align: center;
+}
+
+.echarts-card[data-echarts-state="pending"] .echarts-status {
+  padding: 36px 12px;
+}
+
+.echarts-status.is-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.echarts-config {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 280px;
+  overflow: auto;
+  border-top: 1px solid var(--border-soft);
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+.echarts-card.is-error .code-block {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
 .md table,
 .result-table {
   width: 100%;
@@ -1293,6 +1418,7 @@ details[open] > summary .step-chevron {
 
 .permission-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }

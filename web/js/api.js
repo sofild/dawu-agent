@@ -173,11 +173,12 @@ export function clearSession(sessionId) {
   return apiPost(`/api/chat/clear?session_id=${encodeURIComponent(sessionId)}`, {});
 }
 
-export function respondPermission(sessionId, toolUseId, approved) {
+export function respondPermission(sessionId, toolUseId, approved, alwaysAllow = false) {
   return apiPost("/api/chat/permission", {
     session_id: sessionId,
     tool_use_id: toolUseId,
     approved,
+    always_allow: alwaysAllow,
   });
 }
 

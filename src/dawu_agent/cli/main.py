@@ -247,21 +247,34 @@ async def _stream_to_console(
                 elif isinstance(event, PermissionRequestEvent):
                     spinner_ctx.stop()
                     try:
-                        from rich.prompt import Confirm
+                        from rich.prompt import Prompt
 
                         arg_preview = str(event.tool_input)
                         if len(arg_preview) > 160:
                             arg_preview = arg_preview[:160] + "…"
-                        approved = Confirm.ask(
+                        choice = Prompt.ask(
                             f"[yellow]🔐 请求执行工具[/yellow] [bold]{event.tool_name}[/bold] "
                             f"[dim]({arg_preview})[/dim]\n"
-                            f"[dim]原因: {event.reason}[/dim] 允许执行？",
-                            default=False,
+                            f"[dim]原因: {event.reason}[/dim]\n"
+                            "允许执行？[bold]y[/bold]=允许一次 / "
+                            "[bold]a[/bold]=本会话始终允许 / [bold]n[/bold]=拒绝",
+                            choices=["y", "a", "n"],
+                            default="n",
                         )
-                        agent.respond_permission(approved, tool_use_id=event.tool_use_id)
-                        console.print(
-                            "[green]✓ 已允许[/green]" if approved else "[red]✗ 已拒绝[/red]"
+                        approved = choice in ("y", "a")
+                        agent.respond_permission(
+                            approved,
+                            tool_use_id=event.tool_use_id,
+                            always_allow=choice == "a",
                         )
+                        if choice == "a":
+                            console.print(
+                                f"[green]✓ 已允许，本会话内不再询问 {event.tool_name}[/green]"
+                            )
+                        elif approved:
+                            console.print("[green]✓ 已允许[/green]")
+                        else:
+                            console.print("[red]✗ 已拒绝[/red]")
                     finally:
                         spinner_ctx.start()
 

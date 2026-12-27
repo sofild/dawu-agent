@@ -3,6 +3,7 @@
  */
 
 import { downloadUrl } from "./api.js";
+import { disposeCharts, hydrateCharts } from "./charts.js";
 import {
   renderMarkdown,
   renderToolInput,
@@ -57,6 +58,7 @@ export class Transcript {
 
   reset() {
     this._resetState();
+    disposeCharts(this.root);
     this.root.innerHTML = "";
     this.stick = true;
   }
@@ -253,6 +255,7 @@ export class Transcript {
     assistant.blocks.push(withKey);
     const el = this._renderBlockElement(withKey);
     assistant.blocksEl.appendChild(el);
+    hydrateCharts(el);
     this._updateAssistantMeta(assistant);
     this._maybeScroll(forceScroll);
     return withKey;
@@ -268,10 +271,12 @@ export class Transcript {
     const oldEl = this._findBlockElement(block);
     const newEl = this._renderBlockElement(block, oldEl, forceOpen);
     if (oldEl) {
+      disposeCharts(oldEl);
       oldEl.replaceWith(newEl);
     } else {
       this.assistant.blocksEl.appendChild(newEl);
     }
+    hydrateCharts(newEl);
     this._updateAssistantMeta(this.assistant);
   }
 
@@ -353,7 +358,9 @@ export class Transcript {
     const el = this._findBlockElement(block);
     if (!el) return;
     const cursor = block.streaming ? '<span class="streaming-cursor"></span>' : "";
-    el.innerHTML = `${renderMarkdown(block.content)}${cursor}`;
+    disposeCharts(el);
+    el.innerHTML = `${renderMarkdown(block.content, { streaming: block.streaming })}${cursor}`;
+    hydrateCharts(el);
   }
 
   _handleToolUse(event) {
@@ -650,7 +657,7 @@ export class Transcript {
         el.className = "assistant-answer";
         el.dataset.blockKey = block.key;
         const cursor = block.streaming ? '<span class="streaming-cursor"></span>' : "";
-        el.innerHTML = `${renderMarkdown(block.content)}${cursor}`;
+        el.innerHTML = `${renderMarkdown(block.content, { streaming: block.streaming })}${cursor}`;
         return el;
       }
       case "trace": {
@@ -777,15 +784,23 @@ export class Transcript {
           <button class="ghost-btn danger" type="button" data-permission-action="deny" data-tool-use-id="${escapeHtml(
             block.toolUseId
           )}" ${submitting ? "disabled" : ""}>拒绝</button>
-          <button class="primary-btn" type="button" data-permission-action="allow" data-tool-use-id="${escapeHtml(
+          <button class="ghost-btn" type="button" data-permission-action="allow" data-tool-use-id="${escapeHtml(
             block.toolUseId
-          )}" ${submitting ? "disabled" : ""}>${submitting ? "提交中…" : "允许一次"}</button>
+          )}" ${submitting ? "disabled" : ""}>允许一次</button>
+          <button class="primary-btn" type="button" data-permission-action="allow_session" data-tool-use-id="${escapeHtml(
+            block.toolUseId
+          )}" ${submitting ? "disabled" : ""}>${submitting ? "提交中…" : "本会话始终允许"}</button>
         </div>
       `;
     } else if (block.status === "historical") {
       actionsHtml = `<div class="permission-state">${icon("clock", 14)}<span>未决授权（历史记录）</span></div>`;
     } else {
-      const label = block.status === "approved" ? "已允许执行" : "已拒绝执行";
+      const label =
+        block.status === "approved"
+          ? block.alwaysAllow
+            ? "已允许执行（本会话不再询问）"
+            : "已允许执行"
+          : "已拒绝执行";
       const iconName = block.status === "approved" ? "check" : "x";
       actionsHtml = `<div class="permission-state">${icon(iconName, 14)}<span>${label}</span></div>`;
     }
@@ -805,7 +820,7 @@ export class Transcript {
     return el;
   }
 
-  async _respondPermission(toolUseId, approved) {
+  async _respondPermission(toolUseId, approved, alwaysAllow = false) {
     const block =
       this.pendingPermissionBlocks.get(toolUseId) ||
       this.assistant?.blocks.find(
@@ -816,7 +831,8 @@ export class Transcript {
     block.error = "";
     this._replaceBlock(block, { forceScroll: true });
     try {
-      await this.onPermission(toolUseId, approved);
+      await this.onPermission(toolUseId, approved, alwaysAllow);
+      block.alwaysAllow = approved && alwaysAllow;
       block.status = approved ? "approved" : "denied";
       this.pendingPermissionBlocks.delete(toolUseId);
       this._replaceBlock(block);
@@ -877,8 +893,9 @@ export class Transcript {
       const permissionBtn = event.target.closest("[data-permission-action]");
       if (permissionBtn) {
         const toolUseId = permissionBtn.dataset.toolUseId;
-        const approved = permissionBtn.dataset.permissionAction === "allow";
-        await this._respondPermission(toolUseId, approved);
+        const action = permissionBtn.dataset.permissionAction;
+        const approved = action === "allow" || action === "allow_session";
+        await this._respondPermission(toolUseId, approved, action === "allow_session");
       }
     });
   }

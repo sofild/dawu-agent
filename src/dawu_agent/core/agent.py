@@ -143,7 +143,11 @@ class Agent:
         # the host does not answer within the timeout, the call is denied.
         self._permission_responder: PermissionResponder | None = None
         self._permission_timeout_seconds = 0.0
-        self._pending_permission: tuple[str, asyncio.Future[bool]] | None = None
+        # (tool_use_id, tool_name, future) of the ASK request awaiting an answer.
+        self._pending_permission: tuple[str, str, asyncio.Future[bool]] | None = None
+        # Tools approved with "always allow" for the lifetime of this session.
+        # Only overrides ASK decisions; DENY still wins.
+        self._session_allowed_tools: set[str] = set()
         self._hook_system = HookSystem()
         self._sandbox_manager: SandboxManager | None = None
         self._audit_logger: AuditLogger | None = None
@@ -174,18 +178,28 @@ class Agent:
         self._permission_responder = responder
         self._permission_timeout_seconds = max(0.0, timeout_seconds)
 
-    def respond_permission(self, approved: bool, tool_use_id: str | None = None) -> bool:
+    def respond_permission(
+        self,
+        approved: bool,
+        tool_use_id: str | None = None,
+        *,
+        always_allow: bool = False,
+    ) -> bool:
         """Answer a pending :class:`PermissionRequestEvent` (non-async).
 
-        Returns ``False`` when no matching request is pending.
+        ``always_allow=True`` (only meaningful when approving) remembers the
+        tool for the rest of this session so later ASK decisions for it are
+        auto-approved. Returns ``False`` when no matching request is pending.
         """
         pending = self._pending_permission
         if pending is None:
             return False
-        pending_id, future = pending
+        pending_id, pending_tool, future = pending
         if tool_use_id is not None and tool_use_id != pending_id:
             return False
         if not future.done():
+            if approved and always_allow:
+                self._session_allowed_tools.add(pending_tool)
             future.set_result(bool(approved))
         return True
 
@@ -198,7 +212,7 @@ class Agent:
         timeout = self._permission_timeout_seconds
         if responder is None and timeout <= 0:
             return "no interactive permission handler available in this host"
-        _, future = self._pending_permission  # type: ignore[misc]
+        _, _, future = self._pending_permission  # type: ignore[misc]
         try:
             if responder is not None:
                 answer = responder(request)
@@ -225,7 +239,7 @@ class Agent:
 
     def _open_permission_request(self, tc: ToolCall, reason: str) -> PermissionRequestEvent:
         loop = asyncio.get_running_loop()
-        self._pending_permission = (tc.id, loop.create_future())
+        self._pending_permission = (tc.id, tc.name, loop.create_future())
         return PermissionRequestEvent(
             tool_name=tc.name, tool_input=tc.arguments, tool_use_id=tc.id, reason=reason
         )
@@ -994,6 +1008,14 @@ class Agent:
     def _check_tool_permission(self, tc: ToolCall) -> PermissionDecision:
         """Evaluate the permission hierarchy for one tool call (and audit it)."""
         decision = self._permission_manager.check_permission(tc.name, tc.arguments)
+        # Session-level "always allow" upgrades ASK to ALLOW; DENY (hardcoded
+        # or user rule) and plan mode are never overridden.
+        if decision.action == Action.ASK and tc.name in self._session_allowed_tools:
+            decision = PermissionDecision(
+                action=Action.ALLOW,
+                reason="session allow: approved for this session",
+                decision_chain=decision.decision_chain,
+            )
         if self._audit_logger:
             self._audit_logger.log_permission_check(
                 tool_name=tc.name,
@@ -1212,7 +1234,16 @@ class Agent:
             "You are Dawu Agent, an enterprise data analysis assistant. "
             f"The current date and time is {current_time} ({now:%A}). "
             "When the user mentions time-related words (today, yesterday, this week, etc.) "
-            "and you need to search, always pass the appropriate time filter parameter."
+            "and you need to search, always pass the appropriate time filter parameter. "
+            "Chart output contract: only when the user explicitly asks to display data "
+            "with a chart/visualization, include a fenced ```echarts code block in your "
+            "Markdown answer whose body is a strict JSON ECharts option (no comments, no "
+            "JavaScript functions/formatters, no trailing commas). Example: "
+            '```echarts\n{"title":{"text":"..."},"tooltip":{"trigger":"axis"},'
+            '"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},'
+            '"series":[{"name":"...","type":"bar","data":[1,2]}]}\n``` '
+            "Use only real values from tool results, and do not emit echarts blocks for "
+            "ordinary answers."
         )
         # When a skill's triggers match, put the skill-priority constraint at
         # the very top of the system prompt (pairs with the registry's hard
