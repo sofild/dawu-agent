@@ -78,8 +78,8 @@ agent:
   version: "0.1.0"
 
   # Conversation limits
-  max_turns: 50
-  max_tokens_per_session: 100000
+  max_turns: 100
+  max_tokens_per_session: 1000000
 
   # Session budget driving the degradation chain
   # (MODEL_DOWNGRADE -> SKIP_NON_CRITICAL -> REDUCE_CONTEXT -> ABORT).

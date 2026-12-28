@@ -16,6 +16,7 @@ import {
 } from "./api.js";
 import { refreshCharts } from "./charts.js";
 import { DataView } from "./data-view.js";
+import { openPreview } from "./preview.js";
 import { Transcript } from "./transcript.js";
 import {
   confirmDialog,
@@ -347,14 +348,19 @@ function renderRightArtifacts() {
   const items = state.artifacts
     .map(
       (file) => `
-        <a class="artifact-item" href="${downloadUrl(file.path)}" target="_blank" rel="noopener">
-          <span class="artifact-icon">${icon("file", 15)}</span>
-          <span style="min-width:0;flex:1">
-            <span class="artifact-name" style="display:block">${escapeHtml(file.name)}</span>
-            <span class="artifact-path" style="display:block">${escapeHtml(file.path)}</span>
-          </span>
-          ${icon("download", 14)}
-        </a>
+        <div class="artifact-item">
+          <button class="artifact-open" type="button" data-artifact-preview="${escapeHtml(file.path)}" title="点击在线预览">
+            <span class="artifact-icon">${icon("file", 15)}</span>
+            <span style="min-width:0;flex:1">
+              <span class="artifact-name" style="display:block">${escapeHtml(file.name)}</span>
+              <span class="artifact-path" style="display:block">${escapeHtml(file.path)}</span>
+            </span>
+          </button>
+          <div class="artifact-actions">
+            <button class="icon-btn xs" type="button" data-artifact-preview="${escapeHtml(file.path)}" title="预览" aria-label="预览 ${escapeHtml(file.name)}">${icon("eye", 14)}</button>
+            <a class="icon-btn xs" href="${downloadUrl(file.path)}" target="_blank" rel="noopener" title="下载" aria-label="下载 ${escapeHtml(file.name)}">${icon("download", 14)}</a>
+          </div>
+        </div>
       `
     )
     .join("");
@@ -917,6 +923,13 @@ function bindUi() {
   });
 
   els.rightPanelBody?.addEventListener("click", (event) => {
+    const previewTarget = event.target.closest("[data-artifact-preview]");
+    if (previewTarget) {
+      const path = previewTarget.dataset.artifactPreview;
+      const file = state.artifacts.find((item) => item.path === path) || { path };
+      openPreview(file);
+      return;
+    }
     const openView = event.target.closest("[data-rp-open-view]");
     if (openView) {
       setView(openView.dataset.rpOpenView);

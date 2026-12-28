@@ -216,3 +216,7 @@ export function logout() {
 export function downloadUrl(path) {
   return `/api/download?path=${encodeURIComponent(path)}`;
 }
+
+export function getFilePreview(path) {
+  return apiGet(`/api/preview?path=${encodeURIComponent(path)}`);
+}

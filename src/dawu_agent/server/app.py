@@ -36,6 +36,7 @@ from dawu_agent.server.data_views import (
     update_relationship,
 )
 from dawu_agent.server.files import (
+    build_file_preview,
     extract_file_paths,
     get_download_roots,
     is_under_download_roots,
@@ -573,7 +574,7 @@ def create_app(settings: Settings) -> FastAPI:
         return {"id": rel_id, "status": payload.status}
 
     # -----------------------------------------------------------------------
-    # File download
+    # File download & preview
     # -----------------------------------------------------------------------
     @app.get("/api/download")
     async def download(
@@ -590,5 +591,17 @@ def create_app(settings: Settings) -> FastAPI:
             filename=target.name,
             content_disposition_type="attachment",
         )
+
+    @app.get("/api/preview")
+    async def preview(
+        path: str,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        try:
+            return build_file_preview(path, download_roots)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Access denied") from None
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="File not found") from None
 
     return app

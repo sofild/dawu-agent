@@ -87,3 +87,4 @@ docker-volumes/
 *.pyc
 
 memory
+reports/
