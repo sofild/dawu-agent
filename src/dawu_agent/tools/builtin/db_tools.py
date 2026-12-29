@@ -130,6 +130,8 @@ class DBConnectTool(Tool):
             "  - url (string, required): SQLAlchemy URL\n"
             "  - description (string, optional): what this database contains\n"
             "  - read_only (boolean, optional, default true)\n"
+            "  - include_schemas (array of strings, optional): restrict survey/query scope to\n"
+            "    these database/schema names; default is only the URL's own database\n"
             "Returns: connection test result and source summary"
         )
 
@@ -142,6 +144,11 @@ class DBConnectTool(Tool):
                 "url": {"type": "string", "description": "SQLAlchemy URL"},
                 "description": {"type": "string", "description": "What this database contains"},
                 "read_only": {"type": "boolean", "description": "Default true"},
+                "include_schemas": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional database/schema names to restrict scope to",
+                },
             },
             "required": ["name", "url"],
         }
@@ -163,11 +170,15 @@ class DBConnectTool(Tool):
         if not name or not url:
             return ToolResult.error("Both 'name' and 'url' are required.")
         read_only = arguments.get("read_only", True)
+        include_schemas = [
+            str(s).strip() for s in (arguments.get("include_schemas") or []) if str(s).strip()
+        ]
         config = DataSourceConfig(
             name=name,
             url=url,
             description=str(arguments.get("description", "")),
             read_only=bool(read_only),
+            include_schemas=include_schemas,
         )
         try:
             previous = subsystem.manager.get_source(name)
@@ -403,7 +414,13 @@ class SurveyDatasourceTool(Tool):
             "Parameters:\n"
             "  - source (string, required): data source alias\n"
             "  - business_names (object, optional): {table: {column: 中文名}} overrides\n"
-            "Returns: table/column/relationship counts, pending confirmations, file paths"
+            "  - include_schemas (array of strings, optional): database/schema names to survey.\n"
+            "    Default: only the database/schema this source's URL points to (e.g. a\n"
+            "    MySQL URL .../smart_data surveys just that database, not every database\n"
+            "    on the server). Pass an explicit list only when the user asked for\n"
+            "    cross-database analysis.\n"
+            "Returns: table/column/relationship counts, surveyed schemas, pending "
+            "confirmations, file paths"
         )
 
     @property
@@ -415,6 +432,11 @@ class SurveyDatasourceTool(Tool):
                 "business_names": {
                     "type": "object",
                     "description": "Optional {table: {column: business name}} overrides",
+                },
+                "include_schemas": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of database/schema names to survey",
                 },
             },
             "required": ["source"],
@@ -442,6 +464,9 @@ class SurveyDatasourceTool(Tool):
             return ToolResult.error(f"Unknown source '{source}'. Known: {', '.join(names)}")
         raw_names = arguments.get("business_names") or {}
         business_names = {str(k): {str(c): str(v) for c, v in dict(v).items()} for k, v in dict(raw_names).items()}  # noqa: E501
+        requested_schemas = [
+            str(s).strip() for s in (arguments.get("include_schemas") or []) if str(s).strip()
+        ]
         surveyor = DataSurveyor(
             subsystem.manager,
             subsystem.catalog,
@@ -450,7 +475,9 @@ class SurveyDatasourceTool(Tool):
             sample_rows=subsystem.sample_rows,
         )
         try:
-            report = await surveyor.survey_async(source, business_names)
+            report = await surveyor.survey_async(
+                source, business_names, include_schemas=requested_schemas or None
+            )
         except DataSourceError as e:
             return ToolResult.error(str(e))
         except Exception as e:  # noqa: BLE001 - DB errors are user-facing
@@ -459,6 +486,7 @@ class SurveyDatasourceTool(Tool):
             {
                 "source": report.source,
                 "version": report.version,
+                "schemas": report.schemas,
                 "tables": report.tables,
                 "columns": report.columns,
                 "relationships": report.relationships,
@@ -466,6 +494,7 @@ class SurveyDatasourceTool(Tool):
                 "doc_conflicts": report.doc_conflicts,
                 "added_tables": report.added_tables,
                 "removed_tables": report.removed_tables,
+                "pruned_tables": report.pruned_tables,
                 "files": report.files,
                 "hint": (
                     "Use search_catalog / describe_table to explore the archive; confirm "

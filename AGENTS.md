@@ -61,7 +61,7 @@ skill 优先块），不要在 agent.py 里再堆这类辅助函数。
 ## 数据子系统入口
 
 - CLI：`python -m dawu_agent.cli.main catalog <survey|sources|sync-sources|pending|confirm|reject|search|link|links|snapshot|snapshots|rollback>`。
-- Agent 工具（13 个，均在 `tools/builtin/db_tools.py`）：`list_sources`、`db_connect`、`survey_datasource`、
+- Agent 工具（13 个，均在 `tools/builtin/db_tools.py`）：`list_sources`、`db_connect`、`survey_datasource`（默认只调研数据源 URL 指向的库/schema，可用 `include_schemas` 显式扩大；MySQL 用反引号标识符）、
   `describe_table`、`search_catalog`、`profile_column`、`run_readonly_sql`、`data_check_availability`、
   `data_plan_and_execute`、`cross_source_query`、`lookup_metric`、`search_knowledge`、`save_verified_query`。
 - MCP 服务端：`python -m dawu_agent.server.mcp_server [--http --host --port --config --env]`，

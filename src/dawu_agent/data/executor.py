@@ -177,6 +177,10 @@ class ReadOnlyExecutor:
             columns = None
             if self.catalog is not None:
                 columns = self.catalog.get_table_columns(source, schema or "", table)
+                if columns is None and not schema:
+                    # Unqualified name in a MySQL source: tables are archived
+                    # under their database name, so fall back to any schema.
+                    columns = self.catalog.get_table_columns_any_schema(source, table)
             if columns is None:
                 return None
             return {str(c["name"]) for c in columns}

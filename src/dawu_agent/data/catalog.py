@@ -353,6 +353,49 @@ class DataCatalog:
                 ),
             )
 
+    def delete_table(self, table_id: int) -> None:
+        """Delete one archived table with its columns and any relationship touching it.
+
+        Used only by :meth:`DataSurveyor._prune_out_of_scope` to drop rows that
+        were archived under the wrong source from an over-broad survey.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT source_id, schema_name, table_name FROM table_assets WHERE id = ?",
+                (table_id,),
+            ).fetchone()
+            if not row:
+                return
+            schema = str(row["schema_name"] or "")
+            name = str(row["table_name"])
+            conn.execute(
+                "DELETE FROM relationships WHERE source_id = ? AND "
+                "((src_schema = ? AND src_table = ?) OR (dst_schema = ? AND dst_table = ?))",
+                (int(row["source_id"]), schema, name, schema, name),
+            )
+            conn.execute("DELETE FROM column_assets WHERE table_id = ?", (table_id,))
+            conn.execute("DELETE FROM table_assets WHERE id = ?", (table_id,))
+
+    def delete_relationships_outside_schemas(self, source_name: str, schemas: set[str]) -> int:
+        """Delete relationships whose either side is outside ``schemas``; returns count."""
+        source_id = self.get_source_id(source_name)
+        if source_id is None:
+            return 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, src_schema, dst_schema FROM relationships WHERE source_id = ?",
+                (source_id,),
+            ).fetchall()
+            stale = [
+                int(r["id"])
+                for r in rows
+                if str(r["src_schema"] or "") not in schemas
+                or str(r["dst_schema"] or "") not in schemas
+            ]
+            for rel_id in stale:
+                conn.execute("DELETE FROM relationships WHERE id = ?", (rel_id,))
+            return len(stale)
+
     def list_tables(self, source_name: str) -> list[dict[str, Any]]:
         source_id = self.get_source_id(source_name)
         if source_id is None:
@@ -363,6 +406,31 @@ class DataCatalog:
                 (source_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_table_columns_any_schema(
+        self, source_name: str, table: str
+    ) -> list[dict[str, Any]] | None:
+        """Columns of ``table`` in the source's default schema (first schema owning it).
+
+        MySQL sources archive tables under their database name (``schema_name`` =
+        e.g. ``smart_data``) while users write unqualified ``FROM table``; the
+        resolver falls back to this lookup when the query has no schema prefix.
+        """
+        source_id = self.get_source_id(source_name)
+        if source_id is None:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM table_assets WHERE source_id = ? AND table_name = ? "
+                "ORDER BY CASE WHEN schema_name = '' THEN 1 ELSE 0 END LIMIT 1",
+                (source_id, table),
+            ).fetchone()
+            if not row:
+                return None
+            cols = conn.execute(
+                "SELECT * FROM column_assets WHERE table_id = ? ORDER BY id", (int(row["id"]),)
+            ).fetchall()
+            return [dict(c) for c in cols]
 
     def get_table_columns(
         self, source_name: str, schema: str, table: str

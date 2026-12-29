@@ -13,14 +13,25 @@ from dawu_agent.data.dialects.generic import GenericAdapter
 class MySQLAdapter(GenericAdapter):
     name = "mysql"
 
+    def quote_ident(self, name: str) -> str:
+        # MySQL rejects ANSI double quotes unless ANSI_QUOTES is enabled
+        # (default sql_mode has no ANSI_QUOTES), so profiling/sampling must
+        # use backticks.
+        return f"`{name}`"
+
+    def default_schema(self, conn: Connection) -> str:
+        # The database name in the SQLAlchemy URL (e.g. .../smart_data); one
+        # MySQL server hosts many databases but a source owns only its own.
+        return str(super().default_schema(conn) or "")
+
     def row_estimate(self, conn: Connection, schema: str, table: str) -> int | None:
         try:
             result = conn.execute(
                 text(
                     "SELECT TABLE_ROWS FROM information_schema.TABLES "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t"
+                    "WHERE TABLE_SCHEMA = :s AND TABLE_NAME = :t"
                 ),
-                {"t": table},
+                {"s": schema or self.default_schema(conn), "t": table},
             ).scalar()
             return int(result) if result is not None else None
         except Exception:

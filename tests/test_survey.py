@@ -10,6 +10,7 @@ import pytest
 from dawu_agent.config.loader import DataSourceConfig
 from dawu_agent.data.catalog import DataCatalog
 from dawu_agent.data.connections import ConnectionManager
+from dawu_agent.data.dialects.base import ColumnMeta
 from dawu_agent.data.semantic_store import MetricDefinition, MetricValidationError, SemanticStore
 from dawu_agent.data.survey import DataSurveyor
 
@@ -117,6 +118,44 @@ class TestSurveyPipeline:
         assert second.added_tables == ["coupons"]
         # History is never deleted: the dropped table stays in the catalog.
         assert "tags" in {t["table_name"] for t in catalog.list_tables("shop")}
+
+    def test_survey_prunes_out_of_scope_tables_left_by_earlier_survey(self, stack):
+        surveyor, catalog, _ = stack
+        surveyor.survey("shop")
+        source_id = catalog.get_source_id("shop")
+        # Simulate the earlier bug: rows from another database landed in this source.
+        foreign_id = catalog.upsert_table(source_id, "other_db", "stray_table")
+        catalog.upsert_column(foreign_id, ColumnMeta(name="id", type="INTEGER"))
+        catalog.upsert_relationship(
+            source_id,
+            ("other_db", "stray_table", ["id"]),
+            ("other_db", "stray_table", ["id"]),
+            "n:1",
+            0.9,
+            [{"kind": "naming"}],
+        )
+
+        report = surveyor.survey("shop")
+        assert any("other_db.stray_table" in t for t in report.pruned_tables)
+        remaining = {(t["schema_name"], t["table_name"]) for t in catalog.list_tables("shop")}
+        assert ("other_db", "stray_table") not in remaining
+        rels = catalog.list_relationships(source_name="shop")
+        assert all(rel["src_schema"] != "other_db" for rel in rels)
+
+    def test_scoped_schemas_defaults_to_connection_owner(self, monkeypatch):
+        from dawu_agent.data.dialects.generic import GenericAdapter
+
+        adapter = GenericAdapter()
+        monkeypatch.setattr(adapter, "default_schema", lambda conn: "smart_data")
+        assert adapter.scoped_schemas(object()) == ["smart_data"]
+        assert adapter.scoped_schemas(object(), ["a", "b"]) == ["a", "b"]
+
+    def test_mysql_adapter_uses_backticks(self):
+        from dawu_agent.data.dialects.mysql import MySQLAdapter
+
+        adapter = MySQLAdapter()
+        assert adapter.quote_ident("order") == "`order`"
+        assert adapter.qualified_name("smart_data", "t") == "`smart_data`.`t`"
 
 
 class TestSemanticStore:

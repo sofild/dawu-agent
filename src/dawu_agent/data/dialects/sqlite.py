@@ -24,6 +24,18 @@ class SQLiteAdapter(GenericAdapter):
             return True
         return super().is_introspection_object(schema, table)
 
+    def default_schema(self, conn: Connection) -> str:
+        # SQLite's only schema ("main") is implicit and never needs qualifying.
+        return ""
+
+    def scoped_schemas(
+        self, conn: Connection, include_schemas: list[str] | None = None
+    ) -> list[str]:
+        if include_schemas:
+            return [str(s) for s in include_schemas]
+        # list_tables normalizes SQLite schemas to "", so the scope set matches that.
+        return [""]
+
     def list_tables(
         self, conn: Connection, include_schemas: list[str] | None = None
     ) -> list[TableMeta]:

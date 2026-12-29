@@ -362,6 +362,9 @@ def _load_data_subsystem(config: Path, env: str):
 def catalog_survey(
     source: str = typer.Argument("", help="Data source name (see `dawu catalog sources`)"),
     all_sources: bool = typer.Option(False, "--all", help="Survey every configured source"),
+    include_schemas: str = typer.Option(
+        "", "--include-schemas", help="Comma-separated schemas to survey (default: source's own DB)"
+    ),
     config: Path = typer.Option("config", "--config", "-c"),
     env: str = typer.Option("development", "--env", "-e"),
 ) -> None:
@@ -382,15 +385,17 @@ def catalog_survey(
         subsystem.manager,
         subsystem.catalog,
         base_dir=subsystem.base_dir,
-        knowledge_dir=subsystem.knowledge_dir,
+        knowledge_dir=subsystem.knowledge.root,
         sample_rows=subsystem.sample_rows,
     )
+    scoped = [s.strip() for s in include_schemas.split(",") if s.strip()]
     for name in targets:
         console.print(f"[bold cyan]Surveying[/bold cyan] {name} …")
-        report = surveyor.survey(name)
+        report = surveyor.survey(name, include_schemas=scoped or None)
         table = Table(title=f"Survey report — {name} ({report.version})", border_style="cyan")
         table.add_column("item")
         table.add_column("value")
+        table.add_row("schemas", ", ".join(report.schemas))
         table.add_row("tables", str(report.tables))
         table.add_row("columns", str(report.columns))
         table.add_row("relationships", str(report.relationships))
@@ -399,6 +404,8 @@ def catalog_survey(
             table.add_row("added tables", ", ".join(report.added_tables))
         if report.removed_tables:
             table.add_row("removed tables", ", ".join(report.removed_tables))
+        if report.pruned_tables:
+            table.add_row("pruned out-of-scope", f"{len(report.pruned_tables)} table(s)")
         if report.doc_conflicts:
             table.add_row("doc conflicts", "\n".join(report.doc_conflicts))
         console.print(table)

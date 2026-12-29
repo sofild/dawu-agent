@@ -97,6 +97,9 @@ class GenericAdapter(DialectAdapter):
     ) -> list[str | None]:
         if include_schemas:
             return list(include_schemas)
+        default = str(inspector.default_schema_name or "")
+        if default and default.lower() not in SYSTEM_SCHEMAS:
+            return [default]
         try:
             schemas = [
                 s for s in inspector.get_schema_names() if s.lower() not in SYSTEM_SCHEMAS
@@ -105,6 +108,41 @@ class GenericAdapter(DialectAdapter):
         except Exception:
             # Dialects without schema support (e.g. SQLite) only have the default schema.
             return [None]
+
+    def default_schema(self, conn: Connection) -> str:
+        """The database/schema this connection belongs to (empty when unknown).
+
+        Used as the default survey scope: on MySQL one server hosts many
+        databases, and a source declared as ``.../smart_data`` must not pull in
+        every database's tables. SQLite normalizes to ``""`` (single implicit DB).
+        """
+        try:
+            return str(inspect(conn).default_schema_name or "")
+        except Exception:
+            return ""
+
+    def scoped_schemas(
+        self, conn: Connection, include_schemas: list[str] | None = None
+    ) -> list[str]:
+        """Schemas a survey should cover for this connection.
+
+        Explicit ``include_schemas`` wins; otherwise restrict to the connection's
+        own default database/schema (falling back to all non-system schemas only
+        when the dialect has no meaningful default, e.g. PostgreSQL with ``public``).
+        """
+        if include_schemas:
+            return [str(s) for s in include_schemas]
+        default = self.default_schema(conn)
+        if default and default.lower() not in SYSTEM_SCHEMAS:
+            return [default]
+        try:
+            schemas = [
+                s for s in inspect(conn).get_schema_names()
+                if s.lower() not in SYSTEM_SCHEMAS
+            ]
+            return schemas
+        except Exception:
+            return []
 
     @staticmethod
     def _table_comment(inspector: Any, schema: str | None, table: str) -> str:

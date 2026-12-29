@@ -57,6 +57,8 @@ class SurveyReport:
     doc_conflicts: list[str] = field(default_factory=list)
     added_tables: list[str] = field(default_factory=list)
     removed_tables: list[str] = field(default_factory=list)
+    pruned_tables: list[str] = field(default_factory=list)
+    schemas: list[str] = field(default_factory=list)
     files: dict[str, str] = field(default_factory=dict)
 
 
@@ -78,22 +80,67 @@ class DataSurveyor:
         self.sample_rows = int(sample_rows)
 
     async def survey_async(
-        self, source: str, business_names: dict[str, dict[str, str]] | None = None
+        self,
+        source: str,
+        business_names: dict[str, dict[str, str]] | None = None,
+        include_schemas: list[str] | None = None,
     ) -> SurveyReport:
-        return await asyncio.to_thread(self.survey, source, business_names)
+        return await asyncio.to_thread(
+            self.survey, source, business_names, include_schemas
+        )
+
+    def _prune_out_of_scope(
+        self, source: str, scoped: list[str], current: set[tuple[str, str]]
+    ) -> list[str]:
+        """Remove catalog tables that fall outside the survey scope.
+
+        A table is out of scope when its ``(schema, name)`` was not freshly
+        discovered AND its schema is not among the scoped schemas. Tables dropped
+        inside the scope (same schema, missing from DB) stay as history.
+        Returns the pruned ``schema.table`` labels.
+        """
+        scope_set = {str(s) for s in scoped}
+        source_id = self.catalog.get_source_id(source)
+        if source_id is None:
+            return []
+        discovered = {(schema, name) for schema, name in current}
+        removed: list[str] = []
+        for row in self.catalog.list_tables(source):
+            schema = str(row.get("schema_name", "") or "")
+            name = str(row.get("table_name", ""))
+            if (schema, name) in discovered:
+                continue
+            if schema in scope_set:
+                # In-scope table that vanished from the DB: keep as history.
+                continue
+            removed.append(f"{schema + '.' if schema else ''}{name}")
+            self.catalog.delete_table(int(row["id"]))
+        if removed:
+            self.catalog.delete_relationships_outside_schemas(source, scope_set)
+        return sorted(removed)
 
     def survey(
-        self, source: str, business_names: dict[str, dict[str, str]] | None = None
+        self,
+        source: str,
+        business_names: dict[str, dict[str, str]] | None = None,
+        include_schemas: list[str] | None = None,
     ) -> SurveyReport:
         config = self.manager.get_source(source)
         adapter = get_adapter(_dialect_of(config.url))
         engine = self.manager.get_engine(source)
         version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         report = SurveyReport(source=source, version=version)
+        # Per-call include_schemas overrides the source config (explicit scope wins).
+        requested_schemas = list(include_schemas or []) or list(config.include_schemas or [])
 
         with engine.connect() as conn:
+            # Scope: explicit include_schemas, else only the connection's own
+            # database/schema (one MySQL server hosts many databases; a source
+            # declared as .../smart_data must not absorb every other database).
+            scoped = adapter.scoped_schemas(conn, requested_schemas or None)
+            report.schemas = [str(s) for s in scoped]
             # 1+2. Discover tables and extract their columns.
-            tables = adapter.list_tables(conn, include_schemas=config.include_schemas or None)
+            tables = adapter.list_tables(conn, include_schemas=requested_schemas or None)
             for table in tables:
                 table.columns = adapter.get_columns(conn, table.schema, table.name)
                 table.row_estimate = adapter.row_estimate(conn, table.schema, table.name)
@@ -133,6 +180,16 @@ class DataSurveyor:
         current = {t.name for t in tables}
         report.added_tables = sorted(current - previous)
         report.removed_tables = sorted(previous - current)
+
+        # 6b. Prune out-of-scope rows left by an earlier over-broad survey
+        # (e.g. a MySQL source that previously absorbed every database on the
+        # server). Only tables whose (schema, name) is not in the current scope
+        # are removed, together with their columns and relationships; tables
+        # dropped from the DB inside the scope stay as history.
+        pruned = self._prune_out_of_scope(
+            source, scoped, {(t.schema, t.name) for t in tables}
+        )
+        report.pruned_tables = pruned
 
         # 7. Archive everything (catalog + data map + handbook + manifest).
         manifest = archive_survey(

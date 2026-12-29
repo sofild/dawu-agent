@@ -68,12 +68,14 @@ class ConnectionManager:
             url = str(entry.get("url", "")).strip()
             if not name or not url or name in self._sources:
                 continue
+            raw_schemas = entry.get("include_schemas") or []
             self.add_source(
                 DataSourceConfig(
                     name=name,
                     url=url,
                     description=str(entry.get("description", "")),
                     read_only=bool(entry.get("read_only", True)),
+                    include_schemas=[str(s) for s in raw_schemas if str(s).strip()],
                 )
             )
             added += 1
@@ -93,6 +95,7 @@ class ConnectionManager:
                     "url": s.url,
                     "description": s.description,
                     "read_only": s.read_only,
+                    "include_schemas": list(s.include_schemas),
                 }
                 for s in self._sources.values()
             ]
@@ -131,6 +134,7 @@ class ConnectionManager:
                 "description": s.description,
                 "read_only": s.read_only,
                 "dialect": dialect_of(s.url),
+                "include_schemas": list(s.include_schemas),
             }
             for s in self._sources.values()
         ]

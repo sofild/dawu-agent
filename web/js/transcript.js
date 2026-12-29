@@ -10,7 +10,35 @@ import {
   renderToolResult,
   summarizeToolInput,
 } from "./markdown.js";
-import { copyText, escapeHtml, icon, toast, truncate } from "./ui.js";
+import { copyText, escapeHtml, formatDuration, icon, toast, truncate } from "./ui.js";
+
+function safeJson(value) {
+  try {
+    return typeof value === "string" ? value : JSON.stringify(value ?? "");
+  } catch {
+    return "";
+  }
+}
+
+/** Rough token estimate: CJK glyphs count ~1 token each, other text ~4 chars/token. */
+function estimateTokens(text) {
+  const str = String(text || "");
+  if (!str) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of str) {
+    if (/[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch)) cjk += 1;
+    else other += 1;
+  }
+  return cjk + Math.ceil(other / 4);
+}
+
+function formatTokens(count) {
+  const n = Math.max(0, Math.round(Number(count) || 0));
+  if (n < 1000) return String(n);
+  if (n < 1000000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1000000).toFixed(2)}M`;
+}
 
 const SOFT_ERROR_TYPES = new Set([
   "zero_tool_answer",
@@ -49,6 +77,7 @@ export class Transcript {
     this.turnCount = 0;
     this.toolCallCount = 0;
     this.totalTokensEstimate = 0;
+    this.currentUserText = "";
   }
 
   _nextKey(prefix) {
@@ -102,6 +131,7 @@ export class Transcript {
   appendOptimisticUser(content) {
     this._removeHero();
     this.ensureNewAssistantContext();
+    this.currentUserText = String(content || "");
     const el = document.createElement("div");
     el.className = "msg user";
     el.innerHTML = `<div class="msg-bubble is-pending">${escapeHtml(content)}</div>`;
@@ -180,6 +210,7 @@ export class Transcript {
     }
     this._removeHero();
     this.ensureNewAssistantContext();
+    this.currentUserText = String(event.content || "");
     const el = document.createElement("div");
     el.className = "msg user";
     el.innerHTML = `<div class="msg-bubble">${escapeHtml(event.content || "")}</div>`;
@@ -206,6 +237,7 @@ export class Transcript {
         </div>
         <div class="assistant-blocks"></div>
         <div class="answer-actions" hidden>
+          <span class="answer-stats" data-answer-stats hidden></span>
           <button class="answer-action-btn" type="button" data-copy-answer>${icon("copy", 13)}<span>复制回答</span></button>
         </div>
       </div>
@@ -218,12 +250,16 @@ export class Transcript {
       metaEl: el.querySelector(".assistant-meta"),
       thinkingEl: el.querySelector(".thinking-indicator"),
       actionsEl: el.querySelector(".answer-actions"),
+      statsEl: el.querySelector(".answer-stats"),
       blocks: [],
       finalText: "",
       thinking: false,
       running: false,
       finished: false,
       turnDurations: [],
+      userText: this.currentUserText || "",
+      startedAt: null,
+      durationSeconds: null,
     };
     this.assistants.set(key, this.assistant);
     return this.assistant;
@@ -247,6 +283,59 @@ export class Transcript {
     if (assistant.finalText) label = "已完成";
     assistant.metaEl.textContent = label;
     assistant.actionsEl.hidden = !assistant.finalText && !assistant.blocks.length;
+    this._refreshAnswerStats(assistant);
+  }
+
+  _estimateAssistantTokens(assistant) {
+    const chunks = [];
+    if (assistant.userText) chunks.push(assistant.userText);
+    for (const block of assistant.blocks) {
+      if (block.type === "text") {
+        if (block.content) chunks.push(block.content);
+      } else if (block.type === "trace") {
+        for (const step of block.steps || []) {
+          if (step.input !== null && step.input !== undefined) {
+            chunks.push(safeJson(step.input));
+          }
+          if (step.content) chunks.push(String(step.content));
+        }
+      } else if (block.type === "permission") {
+        if (block.toolInput) chunks.push(safeJson(block.toolInput));
+      }
+    }
+    return chunks.reduce((sum, chunk) => sum + estimateTokens(chunk), 0);
+  }
+
+  _refreshAnswerStats(assistant) {
+    if (!assistant || !assistant.statsEl) return;
+    const duration = assistant.durationSeconds;
+    const tokens = this._estimateAssistantTokens(assistant);
+    const parts = [];
+    if (typeof duration === "number" && duration > 0) {
+      parts.push(`耗时 ${formatDuration(duration * 1000)}`);
+    }
+    if (tokens > 0) parts.push(`约 ${formatTokens(tokens)} tokens`);
+    const ready = assistant.finished || typeof duration === "number";
+    if (!ready || !parts.length) {
+      assistant.statsEl.hidden = true;
+      assistant.statsEl.textContent = "";
+      assistant.actionsEl.classList.remove("has-stats");
+      return;
+    }
+    assistant.statsEl.hidden = false;
+    assistant.statsEl.textContent = parts.join(" · ");
+    assistant.actionsEl.classList.add("has-stats");
+  }
+
+  _finalizeDurations() {
+    this.assistants.forEach((assistant) => {
+      if (typeof assistant.durationSeconds === "number") return;
+      if (!this.replaying && assistant.startedAt !== null) {
+        assistant.durationSeconds = (performance.now() - assistant.startedAt) / 1000;
+      } else if (assistant.turnDurations.length) {
+        assistant.durationSeconds = assistant.turnDurations.reduce((sum, value) => sum + value, 0);
+      }
+    });
   }
 
   _addBlock(block, { forceScroll = false } = {}) {
@@ -285,6 +374,9 @@ export class Transcript {
     this.turnCount = Math.max(this.turnCount, event.turn || this.turnSeq);
     this.assistant = this.assistant || this.ensureAssistant();
     this.assistant.running = !this.replaying;
+    if (!this.replaying && this.assistant.startedAt === null) {
+      this.assistant.startedAt = performance.now();
+    }
     this.currentTurn = {
       turn: event.turn || this.turnSeq,
       textBlock: null,
@@ -558,6 +650,9 @@ export class Transcript {
       const texts = assistant.blocks.filter((block) => block.type === "text");
       assistant.finalText = texts.map((block) => block.content).join("\n\n").trim();
     }
+    if (!this.replaying && assistant.startedAt !== null && assistant.durationSeconds === null) {
+      assistant.durationSeconds = (performance.now() - assistant.startedAt) / 1000;
+    }
     assistant.running = false;
     assistant.finished = true;
     this.setThinking(false);
@@ -628,6 +723,8 @@ export class Transcript {
       if (aborted) {
         this._addMeta("已停止生成", { iconName: "stop" });
       }
+      this._finalizeDurations();
+      this.assistants.forEach((assistant) => this._refreshAnswerStats(assistant));
       this._updateAssistantMeta(this.assistant);
     }
     if (!replay && !aborted && typeof this.onStatus === "function") {
