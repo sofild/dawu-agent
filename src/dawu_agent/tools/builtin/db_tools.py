@@ -169,14 +169,30 @@ class DBConnectTool(Tool):
             description=str(arguments.get("description", "")),
             read_only=bool(read_only),
         )
+        try:
+            previous = subsystem.manager.get_source(name)
+        except DataSourceError:
+            previous = None
         subsystem.manager.add_source(config)
         ok, detail = subsystem.manager.test_connection(name)
         if not ok:
+            # Roll back so a failed connect leaves no in-memory ghost source.
+            if previous is not None:
+                subsystem.manager.add_source(previous)
+            else:
+                subsystem.manager.remove_source(name)
             return ToolResult.error(f"Connection failed: {detail}")
         subsystem.catalog.ensure_source(
             name, dialect=_dialect_name(url), url_masked=mask_url(url),
             description=config.description, read_only=config.read_only,
         )
+        # Repair metadata on rows registered bare by earlier ledger writes.
+        subsystem.catalog.update_source_meta(
+            name, dialect=_dialect_name(url), url_masked=mask_url(url),
+            description=config.description, read_only=config.read_only,
+        )
+        # Persist locally (gitignored) so the source survives a restart.
+        subsystem.manager.persist_sources(subsystem.sources_store_path)
         return ToolResult.ok(
             {
                 "name": name,
@@ -1046,7 +1062,11 @@ class DataPlanAndExecuteTool(Tool):
         )
         if result.status == "answered" and result.run:
             data["hint"] = (
-                "Present text as the answer. If the user confirms it, call save_verified_query "
+                "Present the rows as a user-facing Markdown answer (key points + KPI table + "
+                "echarts charts from real values), not raw SQL. For a conclusion report, also "
+                "call report_generate(format='html', output_path='reports/<topic>.html') with "
+                "kpi/table/chart/lineage sections; keep format='markdown' for lineage notes. "
+                "If the user confirms it, call save_verified_query "
                 f"with run_id={result.run['run_id']} and the question."
             )
         return ToolResult.ok(data)

@@ -288,7 +288,9 @@ async def resume_from_handoff(
     state.status = AgentState.IDLE
     state.messages = handoff.messages
     state.turn_number = handoff.turn_number
-    state.max_turns = handoff.max_turns
+    # Never let an old snapshot lower the configured per-message allowance:
+    # a session saved under max_turns=50 must pick up a raised limit (100).
+    state.max_turns = max(state.max_turns, handoff.max_turns)
     # Reset wall clock for the new process; the original started_at is
     # preserved in the handoff for audit but monotonic time cannot cross
     # process boundaries.

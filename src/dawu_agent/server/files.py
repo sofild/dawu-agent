@@ -33,8 +33,6 @@ PREVIEW_TEXT_SUFFIXES = {
     ".js",
     ".ts",
     ".css",
-    ".html",
-    ".htm",
     ".xml",
     ".sql",
     ".sh",
@@ -44,6 +42,7 @@ PREVIEW_TEXT_SUFFIXES = {
     ".java",
     ".go",
 }
+PREVIEW_HTML_SUFFIXES = {".html", ".htm"}
 PREVIEW_IMAGE_MIMES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -128,6 +127,7 @@ def build_file_preview(path: str, roots: list[Path]) -> dict[str, Any]:
         or suffix in PREVIEW_CSV_SUFFIXES
         or suffix in PREVIEW_JSON_SUFFIXES
         or suffix in PREVIEW_TEXT_SUFFIXES
+        or suffix in PREVIEW_HTML_SUFFIXES
     )
     if not supported:
         return unsupported
@@ -137,6 +137,9 @@ def build_file_preview(path: str, roots: list[Path]) -> dict[str, Any]:
 
     if suffix in PREVIEW_MARKDOWN_SUFFIXES:
         return {**meta, "kind": "markdown", "content": text, "truncated": truncated}
+    if suffix in PREVIEW_HTML_SUFFIXES:
+        # Rendered in a sandboxed iframe by the workbench; source comes back as-is.
+        return {**meta, "kind": "html", "content": text, "truncated": truncated}
     if suffix in PREVIEW_CSV_SUFFIXES:
         if "\x00" in text[:1000]:
             return {**meta, "kind": "binary", "reason": "文件包含二进制内容，请下载查看"}

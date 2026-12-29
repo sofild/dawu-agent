@@ -23,7 +23,7 @@ class TestConfigLoader:
         assert settings.env == "development"
         assert settings.llm.provider == "anthropic"
         assert settings.llm.model == "claude-3-5-sonnet-20241022"
-        assert settings.agent.max_turns == 50
+        assert settings.agent.max_turns == 100
         # Permissions section from YAML is now a real settings object.
         assert settings.permissions.default_mode == "default"
         assert settings.permissions.rules["settings"][0]["pattern"] == "file_write"

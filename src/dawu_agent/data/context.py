@@ -37,6 +37,8 @@ class DataSubsystem:
     # Survey parameters (used by survey_datasource / profile_column).
     base_dir: Path = Path("data_catalog")
     sample_rows: int = 5000
+    # Local credential store for runtime-added sources (sources.json, gitignored).
+    sources_store_path: Path = Path("data_catalog/sources.json")
     # Optional LLM client for intent parsing / SQL generation inside the analyst
     # (链路 B); set by the agent after construction so tools share one client.
     llm: Any = None
@@ -46,6 +48,9 @@ class DataSubsystem:
         data_config = settings.data
         manager = ConnectionManager()
         manager.load_from_config(data_config)
+        store_path = Path(data_config.catalog_path).parent / "sources.json"
+        # Runtime sources survive restarts via sources.json; config wins on clash.
+        manager.load_from_store(store_path)
         catalog = DataCatalog(data_config.catalog_path)
         executor = ReadOnlyExecutor(
             manager,
@@ -75,6 +80,7 @@ class DataSubsystem:
             # (data_catalog/catalog.db -> data_catalog/<source>/data_map.md).
             base_dir=Path(data_config.catalog_path).parent,
             sample_rows=data_config.survey_sample_rows,
+            sources_store_path=store_path,
         )
 
     def reload_sources(self, settings: Settings) -> None:

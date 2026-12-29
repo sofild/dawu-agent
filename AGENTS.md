@@ -3,17 +3,17 @@
 面向 AI 编码助手与新成员的「项目事实表」。只记录从代码里不易快速看出的信息；
 与代码冲突时以代码为准，并顺手更新本表。
 
-## 时间敏感事实（最后核对：2026-12-27）
+## 时间敏感事实（最后核对：2026-12-28）
 
 | 项目 | 当前值 | 备注 |
 |---|---|---|
 | Python | 3.10+（本机 Anaconda 3.10） | 使用 `from __future__ import annotations`，勿用 3.11+ 语法 |
-| 安装方式 | 包未 pip 安装，运行时需 `PYTHONPATH=src` | CLI 入口：`python -m dawu_agent.cli.main`；数据层依赖 sqlalchemy/sqlglot/duckdb/aiosqlite 已在 `pyproject.toml`，MCP 服务端可选 `mcp` |
+| 安装方式 | 包未 pip 安装，运行时需 `PYTHONPATH=src` | CLI 入口：`python -m dawu_agent.cli.main`；数据层依赖 sqlalchemy/sqlglot/duckdb/aiosqlite/pymysql 已在 `pyproject.toml`，MCP 服务端可选 `mcp`；Web 与 CLI 统一用项目 `.venv` |
 | 配置 | `config/development.yaml` + `.env` | `${VAR}` 未设置时为空串；`${VAR:-default}` 可给默认值；`tools.mcp_servers` 中 `enabled: true` 的服务器在 Agent 初始化时连接（有超时，失败不阻断启动）；`data:` 段配置外部数据源/目录/预算，`mcp_server:` 段配置数据 MCP 服务端 |
 | Lint | `ruff check src evals tests` → 0 错误 | 规则集 E/F/I/N/W/UP/B/C4/SIM，行宽 100；`cli/main.py`、`server/app.py` 对 B008 豁免 |
 | 类型检查 | `mypy src` 约 247 个历史错误 | 目标是「不新增」，不是清零 |
-| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 287 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层）；主循环测试用 `tests/test_loop_guards.py` 的脚本化 LLM harness，不要走 `Agent.initialize()`；Web API 测试在 `tests/test_web_server.py`（脚本化 FakeAgent，不触发真实 LLM/Chroma） |
-| Web 工作台 | `python web_entry.py`（需设置 `WEB_UI_PASSWORD`） | `/`、`/app`、`/chat` 返回 `web/index.html` 工作台，`/login` 为登录页；无构建链，原生 ES Modules + 自研安全 Markdown 渲染；Web 会话 ID 以 `web-` 开头，日志写入 `sessions/web-*.jsonl`，上下文快照在 `sessions/handoffs/`；`POST /api/chat/stream` 为主流式入口（`GET` 旧入口保留），`POST /api/chat/permission` 应答 `permission_request`；会话历史 `/api/sessions*`；数据资产 `/api/data/*`（浏览 + 候选关系确认/拒绝，写入 `confirmed_by=web`）；`echarts` 围栏代码块由 `web/js/charts.js` 按需加载本地 `web/vendor/echarts.min.js` 渲染为图表（无外部 CDN，严格 JSON + 配置消毒）；其他模块复用 `server/files.py`、`session_store.py`、`data_views.py` |
+| 单元测试 | `PYTHONPATH=src python -m pytest tests --ignore=tests/test_agent.py -o addopts=""` | 310 个用例通过；共享夹具在 `tests/conftest.py`（`shop`：金标 SQLite + 目录 + 语义层）；主循环测试用 `tests/test_loop_guards.py` 的脚本化 LLM harness，不要走 `Agent.initialize()`；Web API 测试在 `tests/test_web_server.py`（脚本化 FakeAgent，不触发真实 LLM/Chroma）；`python_execute` 直连数据库的拦截在 `tests/test_code_execute_guard.py`；`report_generate` 的 HTML/Markdown 输出在 `tests/test_report_tools.py` |
+| Web 工作台 | `python web_entry.py`（需设置 `WEB_UI_PASSWORD`） | `/`、`/app`、`/chat` 返回 `web/index.html` 工作台，`/login` 为登录页；无构建链，原生 ES Modules + 自研安全 Markdown 渲染；Web 会话 ID 以 `web-` 开头，日志写入 `sessions/web-*.jsonl`，上下文快照在 `sessions/handoffs/`；`POST /api/chat/stream` 为主流式入口（`GET` 旧入口保留），`POST /api/chat/permission` 应答 `permission_request`；会话历史 `/api/sessions*`；数据资产 `/api/data/*`（浏览 + 候选关系确认/拒绝，写入 `confirmed_by=web`）；`echarts` 围栏代码块由 `web/js/charts.js` 按需加载本地 `web/vendor/echarts.min.js` 渲染为图表（无外部 CDN，严格 JSON + 配置消毒）；`/api/preview` 对 `.html/.htm` 返回 `kind="html"`，工作台用 `sandbox="allow-scripts"` 的 iframe `srcdoc` 渲染结论报告；`report_generate` 的 HTML 模板在 `tools/builtin/data_tools.py`（KPI 卡片/表格/ECharts/折叠溯源区），Markdown 仅用于溯源中间稿；其他模块复用 `server/files.py`、`session_store.py`、`data_views.py` |
 | 评测 | `PYTHONPATH=src python evals/run.py --suite regression --k 1`；`--check-golden` | regression 需要真实模型 Key；`--check-golden` 只跑 data_qa 黄金集 SQL 校验，无需 Key；pass^k 语义，基线在 `evals/baseline.json`；`--suite data_qa` 每次会在临时目录自动 survey 金标库、确认外键、写入 gmv 指标并放行 ASK 权限（模型走 `data_plan_and_execute` 或 `run_readonly_sql` 都算通过 tool_selection） |
 | CI | `.github/workflows/ci.yml` | test → build；`eval-gate` 仅在配置 `EVAL_MODEL_API_KEY` 时运行 |
 
@@ -48,6 +48,9 @@ skill 优先块），不要在 agent.py 里再堆这类辅助函数。
   （会破坏 prompt cache 前缀）。
 - **数据只读且不可绕过**：外部库连接默认 `read_only`，所有 SQL 必须经过
   `data/sqlguard.py` + `executor.py`（新增数据工具一律复用 `ReadOnlyExecutor`，不要另开执行路径）。
+  `python_execute` 在工具入口拦截数据库连接代码（pymysql/sqlalchemy/sqlite3/duckdb 等），
+  外部数据源只能经数据工具访问；运行时 `db_connect` 的数据源持久化在
+  `data_catalog/sources.json`（本地凭据文件，已 gitignore，启动自动加载、YAML 同名源优先）。
   只有 `status="confirmed"` 的关系才会驱动自动 JOIN；候选关系需人工确认
   （`dawu catalog confirm` 或 `catalog.set_relationship_status`）。
 - **数据内容不可信**：查询返回的文本回流模型前必须经 `security/output_guard.py`
@@ -57,7 +60,7 @@ skill 优先块），不要在 agent.py 里再堆这类辅助函数。
 
 ## 数据子系统入口
 
-- CLI：`python -m dawu_agent.cli.main catalog <survey|sources|pending|confirm|reject|search|link|links|snapshot|snapshots|rollback>`。
+- CLI：`python -m dawu_agent.cli.main catalog <survey|sources|sync-sources|pending|confirm|reject|search|link|links|snapshot|snapshots|rollback>`。
 - Agent 工具（13 个，均在 `tools/builtin/db_tools.py`）：`list_sources`、`db_connect`、`survey_datasource`、
   `describe_table`、`search_catalog`、`profile_column`、`run_readonly_sql`、`data_check_availability`、
   `data_plan_and_execute`、`cross_source_query`、`lookup_metric`、`search_knowledge`、`save_verified_query`。

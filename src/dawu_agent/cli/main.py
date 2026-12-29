@@ -431,6 +431,33 @@ def catalog_sources(
     console.print(table)
 
 
+@catalog_app.command("sync-sources")
+def catalog_sync_sources(
+    config: Path = typer.Option("config", "--config", "-c"),
+    env: str = typer.Option("development", "--env", "-e"),
+) -> None:
+    """Backfill catalog source rows (dialect/url/description) from sources.json."""
+    subsystem, _ = _load_data_subsystem(config, env)
+    updated = 0
+    for source in subsystem.manager.list_sources():
+        subsystem.catalog.ensure_source(
+            source["name"],
+            dialect=source.get("dialect", ""),
+            url_masked=source.get("url", ""),
+            description=source.get("description", ""),
+            read_only=bool(source.get("read_only", True)),
+        )
+        subsystem.catalog.update_source_meta(
+            source["name"],
+            dialect=source.get("dialect", ""),
+            url_masked=source.get("url", ""),
+            description=source.get("description", ""),
+            read_only=bool(source.get("read_only", True)),
+        )
+        updated += 1
+    console.print(f"[green]Synced {updated} data source(s) into the catalog.[/green]")
+
+
 @catalog_app.command("pending")
 def catalog_pending(
     source: str = typer.Argument("", help="Restrict to one source"),

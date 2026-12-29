@@ -106,6 +106,18 @@ function renderPreviewBody(data) {
       data.data_url || ""
     )}" alt="${escapeHtml(data.name || "图片预览")}" /></div>`;
   }
+  if (kind === "html") {
+    const content = String(data.content || "");
+    // sandbox without allow-same-origin: scripts may run (charts) but cannot
+    // touch the parent workbench's DOM, cookies or storage.
+    const frame = `<iframe class="preview-html-frame" sandbox="allow-scripts" title="${escapeHtml(
+      data.name || "HTML 预览"
+    )}" srcdoc="${escapeHtml(content)}"></iframe>`;
+    const note = data.truncated
+      ? `<div class="preview-note">文件较大，仅预览前部分内容；完整内容请下载查看。</div>`
+      : "";
+    return `${frame}${note}`;
+  }
   if (kind === "text") {
     const content = String(data.content || "");
     const body = content ? renderCodeBlock(content, data.language || "text") : `<div class="preview-empty">文件为空。</div>`;
@@ -124,7 +136,7 @@ function buildModal({ data, html }) {
   if (data.suffix) metaParts.push(data.suffix.toUpperCase());
   if (typeof data.size === "number") metaParts.push(formatBytes(data.size));
   const meta = metaParts.join(" · ");
-  const isTextLike = ["markdown", "json", "text", "jsonl"].includes(data.kind);
+  const isTextLike = ["markdown", "json", "text", "jsonl", "html"].includes(data.kind);
   const copyBtn = isTextLike
     ? `<button class="ghost-btn" type="button" data-preview-copy>${icon("copy", 13)}<span>复制内容</span></button>`
     : "";
@@ -200,7 +212,9 @@ function showModal(content) {
 }
 
 function rawTextOf(data) {
-  if (data.kind === "markdown" || data.kind === "text") return String(data.content || "");
+  if (data.kind === "markdown" || data.kind === "text" || data.kind === "html") {
+    return String(data.content || "");
+  }
   if (data.kind === "json") return formatJsonContent(data.content);
   if (data.kind === "jsonl") return (data.lines || []).join("\n");
   return "";

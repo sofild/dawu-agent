@@ -88,3 +88,5 @@ docker-volumes/
 
 memory
 reports/
+# Runtime-added data sources carry credentials; never commit them.
+data_catalog/sources.json

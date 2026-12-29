@@ -145,6 +145,49 @@ class FakePermissionAgent(FakeAgent):
 
 
 class TestHandoff:
+    def test_resume_does_not_lower_configured_max_turns(self, tmp_path):
+        """An old snapshot with max_turns=50 must not cap a session configured for 100."""
+        from types import SimpleNamespace
+
+        from dawu_agent.core.budget import Budget
+        from dawu_agent.core.handoff import resume_from_handoff, save_agent_handoff
+        from dawu_agent.core.state import AgentRunState
+        from dawu_agent.llm.base import Message
+
+        old_state = AgentRunState(
+            messages=[Message(role="system", content="sys"), Message(role="user", content="hi")],
+            max_turns=50,
+            turn_number=50,
+        )
+        agent = SimpleNamespace(_state=old_state, _budget=Budget(), _session_log=None)
+        handoff_dir = tmp_path / "handoffs"
+        save_agent_handoff(agent, "web-handoff-max", str(handoff_dir))
+
+        target = SimpleNamespace(
+            _state=AgentRunState(max_turns=100), _budget=Budget(), _session_log=None
+        )
+        asyncio.run(resume_from_handoff(target, "web-handoff-max", handoff_dir=str(handoff_dir)))
+        assert target._state.max_turns == 100
+
+    def test_resume_keeps_higher_snapshot_limit(self, tmp_path):
+        from types import SimpleNamespace
+
+        from dawu_agent.core.budget import Budget
+        from dawu_agent.core.handoff import resume_from_handoff, save_agent_handoff
+        from dawu_agent.core.state import AgentRunState
+
+        agent = SimpleNamespace(
+            _state=AgentRunState(max_turns=200), _budget=Budget(), _session_log=None
+        )
+        handoff_dir = tmp_path / "handoffs"
+        save_agent_handoff(agent, "web-handoff-high", str(handoff_dir))
+
+        target = SimpleNamespace(
+            _state=AgentRunState(max_turns=100), _budget=Budget(), _session_log=None
+        )
+        asyncio.run(resume_from_handoff(target, "web-handoff-high", handoff_dir=str(handoff_dir)))
+        assert target._state.max_turns == 200
+
     def test_save_and_resume_handoff_roundtrip(self, tmp_path):
         from types import SimpleNamespace
 
@@ -379,6 +422,31 @@ class TestChatStreaming:
                 },
             )
             assert response.status_code in (404, 409)
+
+
+class TestFilePreview:
+    def test_html_report_preview_returns_kind_html(self, web_settings, tmp_path):
+        (tmp_path / "reports").mkdir()
+        report = tmp_path / "reports" / "lib.html"
+        report.write_text(
+            "<!DOCTYPE html><html><body><h1>报告</h1></body></html>", encoding="utf-8"
+        )
+        app = server_app.create_app(web_settings)
+        with TestClient(app) as client:
+            _login(client)
+            response = client.get("/api/preview", params={"path": "reports/lib.html"})
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["kind"] == "html"
+            assert "<h1>报告</h1>" in payload["content"]
+
+    def test_preview_outside_roots_is_forbidden(self, web_settings, tmp_path):
+        (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
+        app = server_app.create_app(web_settings)
+        with TestClient(app) as client:
+            _login(client)
+            response = client.get("/api/preview", params={"path": "outside.txt"})
+            assert response.status_code == 403
 
 
 class TestDataApi:

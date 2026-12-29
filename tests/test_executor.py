@@ -162,6 +162,53 @@ class TestConnectionManager:
         ok, detail = manager.test_connection("shop")
         assert ok, detail
 
+    def test_persist_and_load_sources_store(self, tmp_path):
+        from dawu_agent.config.loader import DataSourceConfig
+
+        manager = ConnectionManager()
+        manager.add_source(
+            DataSourceConfig(
+                name="runtime_db",
+                url="sqlite:///runtime.db",
+                description="added via db_connect",
+                read_only=True,
+            )
+        )
+        store = tmp_path / "sources.json"
+        manager.persist_sources(store)
+        assert store.exists()
+        payload = store.read_text(encoding="utf-8")
+        assert "runtime_db" in payload and "sqlite:///runtime.db" in payload
+
+        reloaded = ConnectionManager()
+        assert reloaded.load_from_store(store) == 1
+        source = reloaded.get_source("runtime_db")
+        assert source.description == "added via db_connect"
+        assert source.read_only is True
+
+    def test_config_source_wins_over_store(self, tmp_path):
+        from dawu_agent.config.loader import DataConfig, DataSourceConfig
+
+        store = tmp_path / "sources.json"
+        store.write_text(
+            '{"sources":[{"name":"shop","url":"sqlite:///stale.db"}]}', encoding="utf-8"
+        )
+        manager = ConnectionManager()
+        manager.load_from_config(
+            DataConfig(sources=[DataSourceConfig(name="shop", url="sqlite:///fresh.db")])
+        )
+        assert manager.load_from_store(store) == 0
+        assert manager.get_source("shop").url == "sqlite:///fresh.db"
+
+    def test_remove_source_drops_registry_entry(self, stack):
+        manager, _catalog, _executor = stack
+        manager.remove_source("shop")
+        try:
+            manager.get_source("shop")
+            raise AssertionError("source should have been removed")
+        except Exception as exc:  # noqa: BLE001
+            assert "Unknown data source" in str(exc)
+
     def test_dialect_detection(self):
         from dawu_agent.data.connections import dialect_of
 

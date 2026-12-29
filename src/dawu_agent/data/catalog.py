@@ -236,6 +236,27 @@ class DataCatalog:
             row = conn.execute("SELECT id FROM data_sources WHERE name = ?", (name,)).fetchone()
             return int(row["id"]) if row else None
 
+    def update_source_meta(
+        self,
+        name: str,
+        dialect: str = "",
+        url_masked: str = "",
+        description: str = "",
+        read_only: bool = True,
+    ) -> None:
+        """Backfill dialect/url/description for an existing source row.
+
+        Earlier ``record_query_run`` calls could register a bare source row
+        (empty metadata) before the connection was ever confirmed; a later
+        successful connect or ``catalog sync-sources`` repairs it here.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE data_sources SET dialect = ?, url_masked = ?, description = ?, "
+                "read_only = ? WHERE name = ?",
+                (dialect, url_masked, description, int(read_only), name),
+            )
+
     def mark_surveyed(self, name: str) -> None:
         with self._connect() as conn:
             conn.execute(

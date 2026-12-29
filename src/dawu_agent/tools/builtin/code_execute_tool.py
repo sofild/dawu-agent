@@ -2,12 +2,91 @@
 
 from __future__ import annotations
 
+import ast
+import re
 import uuid
 from pathlib import Path
 from typing import Any
 
 from dawu_agent.security.sandbox import SandboxManager
 from dawu_agent.tools.base import ConcurrencyMode, Tool, ToolCategory, ToolResult
+
+# Database drivers/clients that must never be reached from ad-hoc scripts:
+# external sources are governed by the read-only executor (SQLGuard + ledger +
+# PII masking), and direct connects bypass every one of those controls.
+_DB_MODULES = frozenset({
+    "pymysql",
+    "MySQLdb",
+    "mysql",
+    "mysql.connector",
+    "psycopg",
+    "psycopg2",
+    "asyncpg",
+    "sqlalchemy",
+    "sqlite3",
+    "duckdb",
+    "pyodbc",
+    "cx_Oracle",
+    "oracledb",
+    "aiomysql",
+    "asyncmy",
+    "pymssql",
+})
+
+# Text fallback for code that fails to parse or hides the import (e.g. via
+# importlib / __import__): driver names and explicit connect() calls.
+_DB_TEXT_RE = re.compile(
+    r"(?:"
+    + "|".join(re.escape(m) for m in sorted(_DB_MODULES, key=len, reverse=True))
+    + r"|create_engine\s*\(|\.connect\s*\(|connect\s*\(\s*(?:host|user|password|db|database)\s*=)"
+    , re.DOTALL,
+)
+
+
+def _dotted_module(node: ast.expr) -> list[str]:
+    """Possible dotted paths for an import target (``mysql.connector`` etc.)."""
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        return [*_dotted_module(node.value), node.attr]
+    return []
+
+
+def find_db_access(code: str) -> list[str]:
+    """Return the database-access hints found in ``code`` (empty when clean).
+
+    Parses the AST first (so a plain-text mention in a string literal does not
+    trigger), then falls back to a text scan when the source cannot be parsed.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        match = _DB_TEXT_RE.search(code or "")
+        return [match.group(0)] if match else []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                head = alias.name.split(".")[0]
+                if alias.name in _DB_MODULES or head in _DB_MODULES:
+                    hits.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            head = module.split(".")[0]
+            if module in _DB_MODULES or head in _DB_MODULES:
+                hits.append(module)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name in {"connect", "create_engine", "create_async_engine"}:
+                calls_connect = any(
+                    isinstance(arg, ast.keyword)
+                    and arg.arg in {"host", "user", "password", "db", "database", "dsn"}
+                    for arg in node.keywords
+                )
+                if calls_connect or name != "connect":
+                    hits.append(f"{name}()")
+    return sorted(set(hits))
 
 
 class PythonExecuteTool(Tool):
@@ -37,6 +116,10 @@ class PythonExecuteTool(Tool):
             "Execute Python code in a sandboxed subprocess for complex data analysis "
             "and statistical computations. Use this when data_query is insufficient "
             "for multi-step transformations, statistical modeling, or custom logic.\n"
+            "Do NOT connect to databases from this tool (no pymysql/psycopg/sqlite3/"
+            "sqlalchemy/duckdb calls): external sources must go through "
+            "run_readonly_sql / data_plan_and_execute / survey_datasource, and local "
+            "CSV/Excel files through data_query.\n"
             "The code runs in an isolated subprocess with timeout protection.\n"
             "Output via print() will be captured and returned.\n"
             "Parameters:\n"
@@ -85,6 +168,15 @@ class PythonExecuteTool(Tool):
         code = arguments.get("code", "")
         if not code or not code.strip():
             return ToolResult.error("No code provided to execute")
+
+        db_hits = find_db_access(code)
+        if db_hits:
+            return ToolResult.error(
+                "Database access from python_execute is blocked (found: "
+                f"{', '.join(db_hits)}). Use run_readonly_sql / data_plan_and_execute / "
+                "survey_datasource for external databases, or data_query for local "
+                "CSV/Excel files."
+            )
 
         timeout = arguments.get("timeout", 60)
         save_result = arguments.get("save_result", False)

@@ -1243,7 +1243,16 @@ class Agent:
             '"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},'
             '"series":[{"name":"...","type":"bar","data":[1,2]}]}\n``` '
             "Use only real values from tool results, and do not emit echarts blocks for "
-            "ordinary answers."
+            "ordinary answers. "
+            "Database access rule: external data sources may only be reached through the "
+            "registered data tools (list_sources / db_connect / survey_datasource / "
+            "run_readonly_sql / data_plan_and_execute / cross_source_query); never connect "
+            "to a database from python_execute (pymysql, sqlalchemy, sqlite3, duckdb, etc.). "
+            "Deliverable rule: when the user asks for a report/analysis deliverable, make the "
+            "final chat answer a user-facing Markdown summary (key points + KPI table + "
+            "echarts fenced charts from real values) AND produce a self-contained HTML report "
+            "with report_generate(format=\"html\") under reports/; keep SQL/table lineage in a "
+            "collapsed provenance section at the end of the report instead of leading with it."
         )
         # When a skill's triggers match, put the skill-priority constraint at
         # the very top of the system prompt (pairs with the registry's hard

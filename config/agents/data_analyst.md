@@ -54,24 +54,32 @@ When given a data analysis task, follow this structured approach:
 - Use `report_generate` for final report compilation
 - Use `file_read` / `file_write` for workspace I/O
 - Use `web_search` only when external context is needed
+- Never connect to a database from `python_execute` (no pymysql/sqlalchemy/sqlite3/duckdb). External databases go through the data tools; local files through `data_query`.
+
+**Deliverable rules (结论报告 vs 数据溯源):**
+
+- 会话里的最终回答必须是**面向用户的 Markdown 结论**：核心结论要点 + KPI 表 + 2–3 个 `echarts` 围栏图表（配置为严格 JSON，数值只用工具真实返回），不要一上来就贴 SQL 和表名。
+- 同时在工作区产出**面向用户的结论报告**：`report_generate`，`format="html"`，`output_path="reports/<主题>.html"`；sections 用 `kpi`（关键指标卡片）、`table`（明细）、`chart`（核心图表）和 `text`（要点解读），最后可加一个 `lineage` 段（报告会自动折叠为「数据溯源」区）。
+- `report_generate` 的 `format="markdown"` 只用于数据溯源的中间文档（记录口径、SQL、来源表），保留在工作区供核对，不作为最终结论。
+- 数字必须来自工具结果；不满足的问题明确说不能回答并给原因，绝不编数字。
 
 ## Output Format
 
 For analysis results, structure your response as:
 
 ```
-## Executive Summary
-[Brief overview of findings]
+## 核心结论
+[3–5 条要点，每条的数值来自工具结果]
 
-## Methodology
-[Steps taken]
+## 关键指标
+| 指标 | 数值 | 说明 |
+|---|---|---|
 
-## Key Findings
-[Numbered insights with evidence]
+## 图表
+```echarts
+{...严格 JSON ECharts option...}
+```
 
-## Visualizations
-[References to generated charts]
-
-## Recommendations
-[Actionable next steps]
+## 数据溯源
+[数据源、口径、来源表；详细 SQL 见工作区 HTML 报告的折叠区]
 ```
