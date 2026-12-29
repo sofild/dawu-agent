@@ -4,20 +4,28 @@
 
 # Environment & Secrets
 .env
-.trae
-.agents/skills
 .env.*
 !.env.example
+config/local.yaml
 *.pem
 *.key
 secrets/
 
-# Runtime & Workspace
+# Local tooling / IDE metadata (not part of the open-source runtime)
+.trae/
+.agents/
+.vscode/
+.idea/
+
+# Runtime & Workspace (generated per-machine data)
 workspace/
 sessions/
 memory/
 !memory/.gitkeep
 uploads/
+knowledge/
+reports/
+.screenshots/
 
 # Python
 __pycache__/
@@ -50,8 +58,6 @@ ENV/
 .venv
 
 # IDEs
-.vscode/
-.idea/
 *.swp
 *.swo
 *~
@@ -86,7 +92,7 @@ docker-volumes/
 *__pycache__*
 *.pyc
 
-memory
-reports/
-# Runtime-added data sources carry credentials; never commit them.
-data_catalog/sources.json
+# Local data catalog: runtime SQLite, surveyed data maps, and
+# runtime-added data sources (sources.json) that carry credentials.
+# Never commit anything under data_catalog/.
+data_catalog/
