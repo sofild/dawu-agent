@@ -13,6 +13,7 @@ from dawu_agent.config.loader import Settings
 from dawu_agent.core.agent import Agent
 from dawu_agent.core.budget import Budget, BudgetConfig
 from dawu_agent.core.events import (
+    AssistantTextEvent,
     ErrorEvent,
     FinalResponseEvent,
     PermissionRequestEvent,
@@ -247,6 +248,21 @@ class TestParallelReadOnlyTools:
         assert [r.tool_use_id for r in results] == ["call-1-0", "call-1-1", "call-1-2"]
         assert final_text(events) == "完成"
 
+    async def test_parallel_reads_respect_max_concurrent_tools(self):
+        agent, _ = make_agent([Step(tools=[("fa", {"q": 1}), ("fb", {"q": 2}),
+                                           ("fc", {"q": 3})],
+                                    finish="tool_calls"), Step("完成")])
+        agent.settings.tools.max_concurrent_tools = 1
+        log: list[str] = []
+        for name in ("fa", "fb", "fc"):
+            agent._tool_registry.register(TimedTool(name, 0.05, log))
+            agent._tool_registry.register_triggers(name, [TRIGGER])
+        events = await run(agent, QUERY)
+        results = [e for e in events if isinstance(e, ToolResultEvent)]
+        assert [r.tool_use_id for r in results] == ["call-1-0", "call-1-1", "call-1-2"]
+        # 上限为 1 时不允许交错：每个 start 后面紧跟自己的 end
+        assert log == ["start:fa", "end:fa", "start:fb", "end:fb", "start:fc", "end:fc"]
+
 
 class TestObservabilityEvents:
     async def test_turn_end_and_llm_call_carry_latency_and_token_fields(self):
@@ -431,3 +447,43 @@ class TestScenarioRouting:
             Message(role="tool", content="r", tool_call_id="c"),
         ]
         assert agent._client_for_turn() is fast_client
+
+    def _agent_with_fast(self, primary_steps, fast_steps):
+        from dawu_agent.config.loader import LLMConfig, ModelProfile
+        from dawu_agent.llm.router import ModelRouter
+
+        agent, llm = make_agent(primary_steps)
+        cfg = LLMConfig(profiles={"fast": ModelProfile(api_key="k", name="m", api_type="openai")})
+        router = ModelRouter(cfg, scenario_map={"fast": "fast"})
+        fast_client = ScriptedLLM(fast_steps)
+        router._clients["fast"] = fast_client
+        agent._model_router = router
+        return agent, llm, fast_client
+
+    async def test_answer_from_a_fast_turn_is_rewritten_by_the_primary_model(self):
+        agent, llm, fast_client = self._agent_with_fast(
+            [tool_step(), Step("主模型交付答案")], [Step("fast 抢答")]
+        )
+        events = await run(agent, QUERY)
+        streamed = "".join(e.content for e in events if isinstance(e, AssistantTextEvent))
+        assert "fast 抢答" not in streamed
+        assert final_text(events) == "主模型交付答案"
+        assert fast_client.calls == 1
+        assert llm.calls == 2
+
+    async def test_fast_turn_that_calls_tools_keeps_its_text(self):
+        agent, llm, fast_client = self._agent_with_fast(
+            [tool_step(), Step("主模型交付答案")],
+            [
+                Step(text="先看数据", tool={"q": 2}, finish="tool_calls"),
+                Step("fast 抢答"),
+            ],
+        )
+        events = await run(agent, QUERY)
+        streamed = "".join(e.content for e in events if isinstance(e, AssistantTextEvent))
+        assert "先看数据" in streamed
+        assert "fast 抢答" not in streamed
+        assert final_text(events) == "主模型交付答案"
+        assert fast_client.calls == 2
+        assert llm.calls == 2
+        assert len([e for e in events if isinstance(e, ToolResultEvent)]) == 2

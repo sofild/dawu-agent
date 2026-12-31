@@ -126,6 +126,8 @@ class Agent:
         self._primary_llm_client: ILLMClient | None = None
         # P2-4 场景路由：仅当对应 profile 配置了可用 api_key 时才会切换模型。
         self._model_router: ModelRouter | None = None
+        # fast 轮没调工具就给出答案时置位：下一轮强制回主模型重写交付文本。
+        self._fast_answer_retry = False
         self._tool_registry = ToolRegistry(
             max_concurrent=settings.tools.max_concurrent_tools,
             max_result_chars=settings.tools.max_result_chars,
@@ -582,6 +584,9 @@ class Agent:
             yield ErrorEvent(error_type="already_running", action="abort")
             return
 
+        # 每轮开始都清掉「fast 试探后需主模型重写」的一次性标记。
+        self._fast_answer_retry = False
+
         # Ensure state is reset to IDLE if the generator is closed early
         # (e.g., consumer raised on an ErrorEvent). Otherwise consecutive
         # turns would be rejected with `already_running`.
@@ -775,6 +780,9 @@ class Agent:
                     # P2-4 场景路由：工具调用后的“观察→下一步”轮走 fast profile；
                     # 仅在对应 profile 配置了 api_key 时生效，否则沿用原客户端。
                     llm_for_call = self._client_for_turn()
+                    # fast 轮只是探路：它的文字先不外发，等确认它确实要调工具再补发，
+                    # 若它直接给出答案则整体丢弃并交回主模型重写（见下方 probe 分支）。
+                    fast_probe = llm_for_call is not self._llm_client
                     async for chunk in llm_for_call.chat_stream(
                         messages=self._state.messages,
                         tools=tools if tools else None,
@@ -785,9 +793,10 @@ class Agent:
                             stream_usage.update(chunk.usage)
                         if chunk.content:
                             accumulated_text.append(chunk.content)
-                            text_event = AssistantTextEvent(content=chunk.content)
-                            self._session_log.append(text_event)
-                            yield text_event
+                            if not fast_probe:
+                                text_event = AssistantTextEvent(content=chunk.content)
+                                self._session_log.append(text_event)
+                                yield text_event
                         if chunk.tool_call:
                             tool_calls_buffer.append(chunk.tool_call)
                             tool_event = ToolUseEvent(
@@ -800,7 +809,7 @@ class Agent:
                         if chunk.finish_reason:
                             last_finish_reason = chunk.finish_reason
                             final_text_chunk = "".join(accumulated_text)
-                            if final_text_chunk:
+                            if final_text_chunk and not fast_probe:
                                 final_event = AssistantTextEvent(
                                     content=final_text_chunk, is_final=True
                                 )
@@ -838,6 +847,26 @@ class Agent:
 
                     final_text = "".join(accumulated_text)
                     self._record_llm_spend(token_count, final_text, tool_calls_buffer)
+
+                    # -----------------------------------------------------------
+                    # P2-4: fast only decides the next step. If it answered
+                    # instead of calling a tool, that text must not become the
+                    # deliverable: discard it (messages untouched) and force the
+                    # primary model to write the answer on the next turn. When
+                    # it did call tools, flush the buffered text now that the
+                    # outcome is known.
+                    # -----------------------------------------------------------
+                    if fast_probe:
+                        if not tool_calls_buffer:
+                            self._fast_answer_retry = True
+                            continue
+                        if final_text:
+                            probe_text = AssistantTextEvent(content=final_text)
+                            self._session_log.append(probe_text)
+                            yield probe_text
+                            self._session_log.append(
+                                AssistantTextEvent(content=final_text, is_final=True)
+                            )
 
                     # -----------------------------------------------------------
                     # Per-turn tool call cap.  Too many calls in one assistant
@@ -1292,9 +1321,15 @@ class Agent:
         api_key); otherwise keep the current client unchanged. Never route
         away from a budget downgrade or a failure fallback — those choices are
         made by the budget/error paths.
+
+        A fast turn that answers instead of calling a tool is discarded by the
+        main loop, which then sets ``_fast_answer_retry``: the deliverable must
+        be written by the primary model, so that turn is forced back to it.
         """
+        retry_with_primary, self._fast_answer_retry = self._fast_answer_retry, False
         if (
-            self._model_router is None
+            retry_with_primary
+            or self._model_router is None
             or self._budget_downgraded
             or self._llm_client is not self._primary_llm_client
         ):
@@ -1532,11 +1567,19 @@ class Agent:
         results_by_idx: list[tuple[ToolResult, bool] | None],
         tool_ms_by_idx: list[int],
     ) -> None:
-        """Run ALLOW + READ_ONLY tool calls concurrently, preserving per-call timings."""
+        """Run ALLOW + READ_ONLY tool calls concurrently, preserving per-call timings.
+
+        Concurrency is capped by ``tools.max_concurrent_tools`` so a model that
+        issues many read-only calls in one turn cannot fan out without bound.
+        """
+        limit = max(1, int(self.settings.tools.max_concurrent_tools or 1))
+        semaphore = asyncio.Semaphore(limit)
+
         async def _timed(member: ToolCall) -> tuple[ToolResult, int]:
-            started = time.perf_counter()
-            res = await self._run_approved_tool(member, user_input, None)
-            return res, int((time.perf_counter() - started) * 1000)
+            async with semaphore:
+                started = time.perf_counter()
+                res = await self._run_approved_tool(member, user_input, None)
+                return res, int((time.perf_counter() - started) * 1000)
 
         started_batch = time.perf_counter()
         coros = [_timed(tool_calls[i]) for i in indices]

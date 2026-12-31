@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 
 import pytest
@@ -149,3 +150,31 @@ class TestSearchKnowledge:
     def test_no_hits_lists_known_document_sets(self, subsystem):
         data = _run(SearchKnowledgeTool(subsystem), {"query": "完全无关的内容xyz"})
         assert data["hits"] == [] and "shop" in data["hint"]
+
+
+class TestCatalogDigestBudget:
+    """摘要必须在工具侧收住体积：超限会被 render_result 头尾截断成非法 JSON。"""
+
+    def test_digest_is_trimmed_and_omissions_are_reported(self):
+        from dawu_agent.tools.builtin.db_tools import _trim_digests
+
+        tables = [
+            {
+                "table": f"DATA_T{i:03d}",
+                "comment": "业务表中文注释" * 6,
+                "columns": [f"COL{j}_名称" for j in range(6)],
+            }
+            for i in range(40)
+        ]
+        trimmed, omitted = _trim_digests({"shop": tables}, budget=1000)
+        assert 0 < len(trimmed["shop"]) < len(tables)
+        assert omitted == {"shop": {"shown": len(trimmed["shop"]), "matched": len(tables)}}
+        assert len(json.dumps(trimmed, ensure_ascii=False)) <= 1000
+
+    def test_small_digest_is_returned_untouched(self):
+        from dawu_agent.tools.builtin.db_tools import _trim_digests
+
+        tables = [{"table": "orders", "comment": "订单", "columns": ["id", "amount"]}]
+        trimmed, omitted = _trim_digests({"shop": tables}, budget=1000)
+        assert trimmed == {"shop": tables}
+        assert omitted == {}

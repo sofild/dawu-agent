@@ -10,8 +10,8 @@ in the catalog.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -230,8 +230,9 @@ class ReadOnlyExecutor:
     def _spill(self, source: str, columns: list[str], rows: list[dict[str, Any]]) -> str:
         self.results_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        digest = hashlib.sha1(f"{source}{stamp}".encode(), usedforsecurity=False).hexdigest()[:8]
-        path = self.results_dir / f"{source}_{stamp}_{digest}.csv"
+        # 同源同秒的并发查询会撞名（并行只读工具），用 uuid 保证落盘文件唯一。
+        unique = uuid.uuid4().hex[:8]
+        path = self.results_dir / f"{source}_{stamp}_{unique}.csv"
         pd.DataFrame(rows, columns=columns).to_csv(path, index=False, encoding="utf-8-sig")
         return str(path)
 

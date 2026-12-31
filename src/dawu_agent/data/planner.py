@@ -42,7 +42,6 @@ _IDENT = re.compile(r"(?<![\w.])([A-Za-z_]\w*)(?![\w.(])")
 _DESC = re.compile(r"从高到低|降序|从大到小|排名|排行|top\s*\d+|前\s*\d+", re.IGNORECASE)
 _ASC = re.compile(r"从低到高|升序|从小到大", re.IGNORECASE)
 _RANKING_LIMIT = 100
-_QUOTED = re.compile(r"'([^']*)'")
 
 
 @dataclass
@@ -158,7 +157,10 @@ def _entity_conflict(plan: QueryPlan, sql: str) -> str | None:
     ``intent.entities["_universe"]``（由 analyst 注入）列出同一实体映射已知的
     全部编码值；当前问句解析到的值集合是 ``_current``。存储 SQL 里出现同一
     映射的**其他**编码值，说明它是另一所学校/对象的查询，不能整句复用。
+    加不加引号都算绑定（``upload_domain = 1234567890`` 与 ``= '1234567890'``）。
     """
+    from dawu_agent.data.recipes import sql_literals
+
     entities = plan.intent.entities or {}
     universe = {str(v) for v in entities.get("_universe") or [] if v not in (None, "")}
     if not universe:
@@ -167,10 +169,9 @@ def _entity_conflict(plan: QueryPlan, sql: str) -> str | None:
     others = universe - current
     if not others:
         return None
-    for literal in _QUOTED.findall(sql):
-        text = literal.strip()
-        if text in others:
-            return text
+    for literal in sql_literals(sql):
+        if literal in others:
+            return literal
     return None
 
 

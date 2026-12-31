@@ -168,6 +168,25 @@ class TestDataBudget:
         budget.reset()
         assert run(executor.execute_async(SOURCE, "SELECT * FROM orders")).ok
 
+    def test_counters_survive_concurrent_workers(self):
+        """并行只读工具在多个线程里记账，预算上限不能被并发穿透。"""
+        from threading import Thread
+
+        budget = DataBudget(max_queries=0, max_rows=0, max_ms=0)
+
+        def worker() -> None:
+            for _ in range(500):
+                budget.reserve()
+                budget.consume(1, 1)
+
+        threads = [Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert budget.snapshot()["queries"] == 4000
+        assert budget.rows == 4000
+
 
 class TestMetricFeedback:
     def test_saved_metric_is_versioned_and_resolvable(self, shop):

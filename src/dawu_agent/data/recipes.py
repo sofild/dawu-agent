@@ -29,7 +29,7 @@ Recipe YAML schema::
         assertions:
           - {kind: non_empty}
     notes: [金额单位万元]
-    example_values: {upload_domain: "4142010486"}
+    example_values: {upload_domain: "1234567890"}
 
 Rules enforced here (see docs/qa-latency-optimization.md §5):
 
@@ -38,10 +38,11 @@ Rules enforced here (see docs/qa-latency-optimization.md §5):
 * **R3 candidate → verified** — only ``verified`` recipes run automatically on
   matching questions; ``candidate`` ones need an explicit ``confirm`` from the
   caller and a verified re-run before being promoted.
-* **R4 unparameterised constants** — saving scans each SQL statement for quoted
-  string literals that look like business codes/entity values and rejects the
-  recipe unless they are inside an allowed slot default or noted as reference
-  values. Nothing entity-specific is hardcoded in this module.
+* **R4 unparameterised constants** — saving scans each SQL statement for
+  constants that look like business codes/entity values (quoted *or* bare
+  numeric) and rejects the recipe unless they are inside an allowed slot
+  default or noted as reference values. Nothing entity-specific is hardcoded in
+  this module.
 
 Execution never happens here: callers run rendered SQL through
 :class:`dawu_agent.data.executor.ReadOnlyExecutor` (``run_query_recipe`` tool /
@@ -68,6 +69,12 @@ _NUMERIC_RE = re.compile(r"^-?\d+(\.\d+)?$")
 # (school/district codes, domains) or an identifier-like value. Status words
 # such as 'ok' are short and usually comparisons against enum columns.
 _CODE_LIKE_RE = re.compile(r"^[0-9A-Za-z:_-]{4,}$")
+# Bare numeric literals bind a value just as hard as quoted ones
+# (``upload_domain = 1234567890``), so R1/R4 must see them too. Identifiers
+# (``DATA_D68__TSG``) and decimals are excluded by the look-around; pagination
+# counts are structural, not business constants.
+_BARE_NUMBER_RE = re.compile(r"(?<![\w.$])(\d{4,})(?![\w.])")
+_PAGINATION_RE = re.compile(r"\b(?:LIMIT|OFFSET|TOP)\s+\d+", re.IGNORECASE)
 
 _RECIPE_STATUSES = {"candidate", "verified"}
 
@@ -210,20 +217,33 @@ def render_sql(sql: str, slots: list[Slot], values: dict[str, Any]) -> str:
     return _SLOT_RE.sub(_replace, sql)
 
 
+def sql_literals(sql: str) -> list[str]:
+    """Every constant value a statement pins: quoted literals and bare numbers.
+
+    Numbers inside quotes are reported once (as the quoted text), and
+    ``LIMIT`` / ``OFFSET`` / ``TOP`` counts are excluded — they are structural,
+    not business constants. Shared by the R4 save guard and the R1 reuse guard.
+    """
+    text = sql or ""
+    literals = [literal.strip() for literal in _QUOTED_RE.findall(text)]
+    bare_source = _PAGINATION_RE.sub(" ", _QUOTED_RE.sub("''", text))
+    literals.extend(_BARE_NUMBER_RE.findall(bare_source))
+    return [literal for literal in literals if literal]
+
+
 def scan_unparameterised(sql: str, allowed_values: set[str] | None = None) -> list[str]:
-    """R4 guard: list quoted literals that look like un-slotified constants.
+    """R4 guard: list literals that look like un-slotified constants.
 
     Parameters are checked at the *template* level: any placeholder makes the
-    statement parameterised, but string literals still present in the SQL are
-    checked for code-like values (pure digits or long identifiers) such as a
-    school code or upload domain. ``allowed_values`` holds values explicitly
+    statement parameterised, but constants still present in the SQL are checked
+    for code-like values (pure digits or long identifiers) such as a school code
+    or upload domain — quoted or not. ``allowed_values`` holds values explicitly
     declared as slot defaults so they are not flagged.
     """
     allowed = {str(v) for v in (allowed_values or set())}
     hits: list[str] = []
-    for literal in _QUOTED_RE.findall(sql or ""):
-        text = literal.strip()
-        if not text or text in allowed:
+    for text in sql_literals(sql):
+        if text in allowed:
             continue
         numeric_code = bool(_NUMERIC_RE.match(text)) and len(text) >= 4
         identifier_code = (
@@ -311,6 +331,19 @@ class RecipeStore:
                     ],
                 )
             )
+        created_at = str(data.get("created_at", "") or "")
+        updated_at = str(data.get("updated_at", "") or "")
+        if not created_at or not updated_at:
+            # 手写 YAML 常缺时间戳：回落文件 mtime。否则 is_fresh 会判它过期，
+            # plan_from_recipe / run_query_recipe 随即 mark_stale 把它降级并重写文件。
+            try:
+                stamp = datetime.fromtimestamp(
+                    path.stat().st_mtime, tz=timezone.utc
+                ).isoformat(timespec="seconds")
+            except OSError:
+                stamp = ""
+            created_at = created_at or stamp
+            updated_at = updated_at or stamp
         return QueryRecipe(
             name=name,
             source=source,
@@ -324,8 +357,8 @@ class RecipeStore:
             notes=[str(n) for n in (data.get("notes") or [])],
             freshness=dict(data.get("freshness") or {}),
             example_values=dict(data.get("example_values") or {}),
-            created_at=str(data.get("created_at", "") or ""),
-            updated_at=str(data.get("updated_at", "") or ""),
+            created_at=created_at,
+            updated_at=updated_at,
             version=int(data.get("version", 1) or 1),
         )
 
@@ -377,7 +410,22 @@ class RecipeStore:
         note = f"stale: {reason}"
         if note not in recipe.notes:
             recipe.notes.append(note)
-        self.save(recipe)
+        try:
+            self.save(recipe)
+        except RecipeValidationError as e:
+            # 降级是尽力而为：写盘失败（目录不可写 / R4 复检不过）不能打断规划与
+            # 执行链路；内存里的 candidate 状态已经足够阻止自动复用。
+            # 校验错误的消息里会带上未槽位化的字面量（可能是学校编码等业务值），
+            # 只记异常类型，不把业务值写进日志。
+            logger.warning(
+                "recipes.mark_stale_save_failed",
+                extra={"recipe": recipe.name, "error": type(e).__name__},
+            )
+        except OSError as e:
+            logger.warning(
+                "recipes.mark_stale_save_failed",
+                extra={"recipe": recipe.name, "error": f"{type(e).__name__}: {e.strerror}"},
+            )
         return recipe
 
     # ── Matching ──────────────────────────────────────────────────────

@@ -82,7 +82,8 @@ agent:
   max_tokens_per_session: 1000000
   # 上下文有效预算（token），压缩在 65% 处触发；0 = 沿用 max_tokens_per_session。
   context_token_budget: 60000
-  # 过期工具结果早压缩（P2-1）：最近 4 条之外的 role="tool" 结果超过 1200 字符折叠为一行摘要
+  # 过期工具结果早压缩（P2-1）：最近 4 条工具结果（以及最近一轮工具调用的全部结果）之外，
+  # 超过 1200 字符的 role="tool" 结果折叠为一行摘要
   stale_tool_keep_recent: 4
   stale_tool_min_chars: 1200
 

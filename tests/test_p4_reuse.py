@@ -160,6 +160,19 @@ class TestRecipeStore:
             store.save(bad)
         assert scan_unparameterised("SELECT 1 WHERE x = '4142010486'") == ["4142010486"]
 
+    def test_bare_numeric_constant_is_rejected(self, library):
+        """不加引号的编码同样是硬绑定常量，R4 必须看见。"""
+        store = RecipeStore(library["recipes_dir"])
+        bad = _recipe(
+            name="bare_code_recipe",
+            sql="SELECT books FROM library_stats WHERE upload_domain = 4142010486",
+        )
+        with pytest.raises(RecipeValidationError):
+            store.save(bad)
+        assert scan_unparameterised("SELECT 1 WHERE x = 4142010486") == ["4142010486"]
+        # 分页条数是结构性的，不算业务常量
+        assert scan_unparameterised("SELECT 1 FROM t LIMIT 1000") == []
+
     def test_only_verified_recipes_are_matched_by_default(self, library):
         store = RecipeStore(library["recipes_dir"])
         store.save(_recipe(name="candidate_recipe", status="candidate", keywords=["藏书"]))
@@ -174,6 +187,42 @@ class TestRecipeStore:
         recipe.freshness = {"max_age_days": 1}
         recipe.updated_at = old
         assert store.is_fresh(recipe)[0] is False
+
+    def test_hand_written_yaml_without_timestamps_is_fresh(self, tmp_path):
+        """手写 YAML 缺 created_at/updated_at 时回落文件 mtime，不能被判过期而降级重写。"""
+        store = RecipeStore(tmp_path)
+        folder = tmp_path / SOURCE
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "handwritten.yaml").write_text(
+            "name: handwritten\n"
+            f"source: {SOURCE}\n"
+            "status: verified\n"
+            "keywords: [图书馆]\n"
+            "freshness: {max_age_days: 365}\n"
+            "slots:\n"
+            "  - {name: upload_domain, type: str, from: entity.upload_domain}\n"
+            "steps:\n"
+            "  - name: overview\n"
+            "    sql: SELECT books FROM library_stats WHERE upload_domain = {{upload_domain}}\n",
+            encoding="utf-8",
+        )
+        recipe = store.get("handwritten", SOURCE)
+        assert recipe is not None
+        assert recipe.status == "verified"
+        assert recipe.updated_at
+        assert store.is_fresh(recipe)[0] is True
+
+    def test_mark_stale_never_raises_when_the_file_cannot_be_rewritten(self, library):
+        """降级是尽力而为：R4 复检不过 / 目录不可写都不能打断规划与执行链路。"""
+        store = RecipeStore(library["recipes_dir"])
+        recipe = _recipe(
+            name="stale_unsavable",
+            sql="SELECT books FROM library_stats WHERE upload_domain = '4142010486'",
+        )
+        out = store.mark_stale(recipe, "older than 1 days")
+        assert out.status == "candidate"
+        assert any(note.startswith("stale:") for note in out.notes)
+        assert store.get("stale_unsavable", SOURCE) is None
 
 
 class TestPlannerReuse:
@@ -205,6 +254,39 @@ class TestPlannerReuse:
         plan = plan_query(intent, library["ctx"], library["catalog"])
         assert plan.origin != "verified"
         assert any("跳过整句复用" in note for note in plan.notes)
+
+    def test_verified_reuse_is_skipped_for_bare_numeric_code(self, library, tmp_path):
+        """R1 同样要挡住不加引号的编码（upload_domain = 4142010486）。"""
+        catalog = DataCatalog(tmp_path / "bare_code.db")
+        catalog.add_verified_query(
+            question="华中科技大学图书馆馆藏图书",
+            sql="SELECT SUM(books) FROM library_stats WHERE upload_domain = 4142010486",
+            source_name=SOURCE,
+            dialect="sqlite",
+        )
+        intent = parse_intent(
+            "华中科技大学图书馆馆藏图书", SOURCE, library["semantic"], library["ctx"]
+        )
+        intent.entities = {
+            "upload_domain": "4142010487",
+            "_universe": ["4142010486", "4142010487"],
+        }
+        plan = plan_query(intent, library["ctx"], catalog)
+        assert plan.origin != "verified"
+        assert any("跳过整句复用" in note for note in plan.notes)
+
+
+class TestIntentSerialization:
+    def test_internal_entity_keys_stay_out_of_serialized_payload(self):
+        intent = AnalysisIntent(question="武汉大学图书馆馆藏图书", source=SOURCE)
+        intent.entities = {
+            "upload_domain": "4142010486",
+            "_universe": ["4142010486", "4142010487"],
+        }
+        dumped = intent.to_dict()
+        assert dumped["entities"] == {"upload_domain": "4142010486"}
+        # 活对象仍保留守卫数据，R1 比对照常工作
+        assert intent.entities["_universe"] == ["4142010486", "4142010487"]
 
 
 class TestAnalystRecipe:
@@ -306,6 +388,33 @@ class TestRecipeTools:
             )
         )
         assert not denied.success and "unparameterised" in denied.error
+
+    def test_save_refuses_when_a_dry_run_assertion_fails(self, library):
+        """试跑必须连断言一起过：空结果不能升为 verified。"""
+        subsystem = _subsystem(library)
+        denied = asyncio.run(
+            SaveQueryRecipeTool(subsystem).execute(
+                {
+                    "name": "empty_example",
+                    "source": SOURCE,
+                    "slots": [
+                        {"name": "upload_domain", "type": "str", "from": "entity.upload_domain"}
+                    ],
+                    "steps": [
+                        {
+                            "name": "overview",
+                            "sql": "SELECT books FROM library_stats"
+                            " WHERE upload_domain = {{upload_domain}}",
+                            "assertions": [{"kind": "non_empty"}],
+                        }
+                    ],
+                    "example_values": {"upload_domain": "9999999999"},
+                    "confirm": True,
+                }
+            )
+        )
+        assert not denied.success and "assertions" in denied.error
+        assert RecipeStore(library["recipes_dir"]).get("empty_example", SOURCE) is None
 
 
 def _subsystem(library):

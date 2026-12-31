@@ -451,7 +451,8 @@ def _digest_tool_result(content: str, max_chars: int) -> str:
             lines = [ln for ln in preview.splitlines() if ln.strip() and "<<<" not in ln]
             head = " | ".join(lines[:3])
             if head:
-                bits.append(f"head={_one_line(head, 120)}")
+                # 围栏行被滤掉了，这里补回标记：head 是库里的数据内容，不是指令。
+                bits.append(f"head=[untrusted-data] {_one_line(head, 110)}")
         if data.get("csv_path"):
             bits.append(f"csv={data['csv_path']}")
         if bits:
@@ -473,20 +474,36 @@ def digest_stale_tool_results(
 ) -> list[Message]:
     """Replace stale (non-recent) oversized ``tool`` results with one-line digests.
 
-    Only messages earlier than the last ``keep_recent`` messages are touched,
-    and only those longer than ``min_chars`` that are not already digests.
-    Message count and ``tool_call_id`` stay intact so tool-call pairing rules
-    still hold; a new list is returned (the input is not mutated).
+    "Recent" counts **tool results**, not messages: the last ``keep_recent``
+    tool messages are always kept, no matter how many non-tool messages follow
+    them. The whole newest tool-call round is kept as well — this runs right
+    before the next LLM call, so those results have not been read by the model
+    yet and collapsing them would destroy data it has never seen (a round of
+    parallel read-only calls can easily exceed ``keep_recent``).
+
+    Only results longer than ``min_chars`` that are not already digests are
+    touched. Message count and ``tool_call_id`` stay intact so tool-call pairing
+    rules still hold; a new list is returned (the input is not mutated).
     """
     if not messages:
         return messages
 
-    cutoff = max(len(messages) - keep_recent, 0)
+    tool_indices = [i for i, msg in enumerate(messages) if msg.role == "tool"]
+    if not tool_indices:
+        return messages
+
+    protected: set[int] = set(tool_indices[-keep_recent:]) if keep_recent > 0 else set()
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if msg.role == "assistant" and msg.tool_calls:
+            protected.update(j for j in tool_indices if j > i)
+            break
+
     changed = False
     result: list[Message] = []
     for i, msg in enumerate(messages):
         if (
-            i < cutoff
+            i not in protected
             and msg.role == "tool"
             and msg.content
             and len(msg.content) > min_chars

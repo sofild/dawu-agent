@@ -144,6 +144,13 @@ class TestSpillAndLedger:
         assert result.ok
         assert result.spilled_path is None
 
+    def test_spill_paths_are_unique_within_the_same_second(self, stack):
+        """并行只读工具同源同秒落盘时不能互相覆盖。"""
+        _manager, _catalog, executor = stack
+        first = executor._spill("shop", ["id"], [{"id": 1}])
+        second = executor._spill("shop", ["id"], [{"id": 2}])
+        assert first != second
+
 
 class TestConnectionManager:
     def test_mask_url_hides_password(self):

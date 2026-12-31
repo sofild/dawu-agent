@@ -216,7 +216,7 @@ class TestDigestStaleToolResults:
             Message(role="tool", content="x" * 2000, tool_call_id="c2"),
         ]
 
-        out = digest_stale_tool_results(msgs, keep_recent=2, min_chars=200)
+        out = digest_stale_tool_results(msgs, keep_recent=1, min_chars=200)
         assert len(out) == len(msgs)
         assert [m.role for m in out] == [m.role for m in msgs]
         digest = out[2].content
@@ -243,9 +243,44 @@ class TestDigestStaleToolResults:
     def test_plain_text_result_digest_is_single_line(self):
         msgs = [
             Message(role="tool", content="line1\nline2\n" + "y" * 1500, tool_call_id="c1"),
-            Message(role="user", content="recent"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c2", name="q", arguments={})],
+            ),
+            Message(role="tool", content="short", tool_call_id="c2"),
         ]
         out = digest_stale_tool_results(msgs, keep_recent=1, min_chars=100)
         assert out[0].content.startswith("[digest] ")
         assert "\n" not in out[0].content
+
+    def test_recent_tool_results_survive_trailing_messages(self):
+        """`keep_recent` counts tool results, not messages."""
+        msgs = [
+            Message(role="tool", content="a" * 2000, tool_call_id="c1"),
+            Message(role="tool", content="b" * 2000, tool_call_id="c2"),
+            Message(role="tool", content="c" * 2000, tool_call_id="c3"),
+            Message(role="assistant", content="小结"),
+            Message(role="user", content="继续"),
+        ]
+        out = digest_stale_tool_results(msgs, keep_recent=2, min_chars=100)
+        assert out[0].content.startswith("[digest]")
+        assert out[1].content == "b" * 2000
+        assert out[2].content == "c" * 2000
+
+    def test_newest_tool_round_is_never_digested(self):
+        """A round bigger than `keep_recent` has not been read by the model yet."""
+        msgs = [
+            Message(role="user", content="任务"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id=f"c{i}", name="q", arguments={}) for i in (1, 2, 3)],
+            ),
+            Message(role="tool", content="x" * 2000, tool_call_id="c1"),
+            Message(role="tool", content="y" * 2000, tool_call_id="c2"),
+            Message(role="tool", content="z" * 2000, tool_call_id="c3"),
+        ]
+        out = digest_stale_tool_results(msgs, keep_recent=1, min_chars=100)
+        assert out is msgs
         assert len(out[0].content) <= 300

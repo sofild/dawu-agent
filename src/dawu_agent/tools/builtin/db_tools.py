@@ -7,6 +7,7 @@ row caps + ledger); there is no way to execute writes through them.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from dawu_agent.config.loader import DataSourceConfig
@@ -68,6 +69,32 @@ def _render_table(result: Any, max_rows: int = 10) -> str:
     lines.append("")
     lines.append(f"[{'; '.join(meta)}]")
     return "\n".join(lines)
+
+
+# 目录摘要整体预算（字符）。ToolRegistry 的 max_result_chars 兜底是头尾截断，会把
+# JSON 截成非法载荷，所以摘要必须在工具侧先收住体积，并如实标注省略了多少张表。
+_DIGEST_BUDGET = 4000
+
+
+def _trim_digests(
+    digests: dict[str, list[dict[str, Any]]], budget: int
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, int]]]:
+    """Keep the highest-ranked tables per source until the digest fits ``budget``."""
+    trimmed: dict[str, list[dict[str, Any]]] = {}
+    omitted: dict[str, dict[str, int]] = {}
+    used = 0
+    for source, tables in digests.items():
+        kept: list[dict[str, Any]] = []
+        for table in tables:
+            cost = len(json.dumps(table, ensure_ascii=False)) + 2
+            if kept and used + cost > budget:
+                break
+            kept.append(table)
+            used += cost
+        trimmed[source] = kept
+        if len(kept) < len(tables):
+            omitted[source] = {"shown": len(kept), "matched": len(tables)}
+    return trimmed, omitted
 
 
 class ListSourcesTool(Tool):
@@ -144,12 +171,19 @@ class ListSourcesTool(Tool):
                 digests[source["name"]] = brief
         data: dict[str, Any] = {"sources": sources}
         if digests:
+            digests, omitted = _trim_digests(digests, _DIGEST_BUDGET)
             data["catalog_digest"] = digests
             data["digest_note"] = (
                 "Each table: name | comment | core columns (up to 6). "
                 "Call search_catalog or describe_table for full columns; "
                 "never scan information_schema with SQL."
             )
+            if omitted:
+                data["digest_truncated"] = omitted
+                data["digest_note"] += (
+                    " Digest truncated to fit the size budget — use "
+                    "search_catalog(keyword=...) for the tables not shown."
+                )
             if keyword:
                 data["keyword"] = keyword
         return ToolResult.ok(data)
@@ -1311,8 +1345,10 @@ class SaveQueryRecipeTool(Tool):
             "每次交付被用户确认后调用。Steps 中的业务常量必须抽成槽位 {{name}}"
             "（学校/地区编码、日期等），工具会扫描 SQL：发现未槽位化的编码常量会拒绝保存（R4）。"
             "Saving as status='verified' requires example_values so the tool can dry-run every "
-            "step through the read-only executor; without it the recipe is stored as 'candidate' "
-            "and needs an explicit confirm before auto-reuse.\n"
+            "step through the read-only executor; the dry run also evaluates each step's "
+            "assertions (e.g. non_empty), and a failing assertion blocks saving. Without "
+            "example_values the recipe is stored as 'candidate' and needs an explicit confirm "
+            "before auto-reuse.\n"
             "Parameters:\n"
             "  - name (string, required): stable recipe name, e.g. library_overview\n"
             "  - source (string, required): data source name\n"
@@ -1449,6 +1485,11 @@ class SaveQueryRecipeTool(Tool):
                     return ToolResult.error(
                         f"step '{step.name}' dry run failed: {outcome.error}"
                     )
+                failed = await self._failed_assertions(subsystem, step, outcome.rows, source)
+                if failed:
+                    return ToolResult.error(
+                        f"step '{step.name}' dry run failed assertions: " + "; ".join(failed)
+                    )
             recipe.status = "verified" if confirmed else "candidate"
         elif confirmed:
             recipe.notes.append("未提供 example_values，无法试跑，先存为 candidate")
@@ -1475,6 +1516,24 @@ class SaveQueryRecipeTool(Tool):
         else:
             data["hint"] = "Verified recipes are matched automatically by tables/metrics/keywords."
         return ToolResult.ok(data)
+
+    @staticmethod
+    async def _failed_assertions(
+        subsystem: DataSubsystem,
+        step: RecipeStep,
+        rows: list[dict[str, Any]],
+        source: str,
+    ) -> list[str]:
+        """Assertions the dry run did not satisfy (R3: only proven steps get verified)."""
+        if not step.assertions:
+            return []
+        from types import SimpleNamespace
+
+        analyst = DataAnalyst.from_subsystem(subsystem)
+        outcomes = await analyst._verify(SimpleNamespace(assertions=step.assertions), rows, source)
+        return [
+            f"{a['kind']}: {a['detail'] or 'not satisfied'}" for a in outcomes if not a["passed"]
+        ]
 
 
 class RunQueryRecipeTool(Tool):

@@ -84,7 +84,13 @@ class AnalysisIntent:
     entities: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        # 内部守卫数据（``_`` 前缀，如 R1 用的 ``_universe`` 全集编码）只服务于
+        # 规划期比对，绝不进任何序列化载荷（LLM brief / 工具结果），否则字典表
+        # 全量编码会把上下文顶到几十 KB。
+        entities = data.get("entities") or {}
+        data["entities"] = {k: v for k, v in entities.items() if not str(k).startswith("_")}
+        return data
 
 
 # ── Catalog snapshot used for term resolution ───────────────────────────────
