@@ -9,6 +9,7 @@ from dawu_agent.core.context_ops import (
     build_skill_priority_block,
     compress_session_history,
     detect_failed_actions,
+    digest_stale_tool_results,
     format_messages_for_dspy,
     inject_failed_actions_block,
 )
@@ -178,3 +179,73 @@ class TestFormatForDspy:
     def test_ok_status_has_no_candidate_block(self):
         msgs = [Message(role="tool", content='{"_status": "ok", "data": []}', tool_call_id="c")]
         assert "[candidates]" not in format_messages_for_dspy(msgs)
+
+
+class TestDigestStaleToolResults:
+    def test_old_long_tool_result_becomes_one_line_digest(self):
+        payload = json.dumps(
+            {
+                "source": "shop",
+                "row_count": 1234,
+                "run_id": "r-9",
+                "summary": "1234 rows, 3 numeric columns",
+                "preview": (
+                    "col | value\n--- | ---\n"
+                    "<<<UNTRUSTED source=shop run=r-9>>>\na | 1\nb | 2\nc | 3\nd | 4\n"
+                ),
+                "csv_path": "runs/r-9.csv",
+                "sql": "SELECT * FROM t",
+                "rows": [{"x": i} for i in range(200)],
+            },
+            ensure_ascii=False,
+        )
+        assert len(payload) > 1200
+        msgs = [
+            Message(role="user", content="任务"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="q", arguments={})],
+            ),
+            Message(role="tool", content=payload, tool_call_id="c1"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c2", name="q", arguments={})],
+            ),
+            Message(role="tool", content="x" * 2000, tool_call_id="c2"),
+        ]
+
+        out = digest_stale_tool_results(msgs, keep_recent=2, min_chars=200)
+        assert len(out) == len(msgs)
+        assert [m.role for m in out] == [m.role for m in msgs]
+        digest = out[2].content
+        assert digest.startswith("[digest]")
+        assert "rows=1234" in digest
+        assert "run_id=r-9" in digest
+        assert "csv=runs/r-9.csv" in digest
+        assert "<<<" not in digest
+        assert len(digest) <= 300
+        # tool_call_id pairing preserved
+        assert out[2].tool_call_id == "c1"
+        # recent messages are untouched
+        assert out[4].content == "x" * 2000
+
+    def test_already_digested_and_short_results_untouched(self):
+        msgs = [
+            Message(role="tool", content="[digest] rows=1", tool_call_id="c1"),
+            Message(role="tool", content="short", tool_call_id="c2"),
+            Message(role="user", content="recent"),
+        ]
+        out = digest_stale_tool_results(msgs, keep_recent=1, min_chars=100)
+        assert out is msgs
+
+    def test_plain_text_result_digest_is_single_line(self):
+        msgs = [
+            Message(role="tool", content="line1\nline2\n" + "y" * 1500, tool_call_id="c1"),
+            Message(role="user", content="recent"),
+        ]
+        out = digest_stale_tool_results(msgs, keep_recent=1, min_chars=100)
+        assert out[0].content.startswith("[digest] ")
+        assert "\n" not in out[0].content
+        assert len(out[0].content) <= 300

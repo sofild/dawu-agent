@@ -54,6 +54,7 @@ export class Transcript {
     this.scroll = scrollContainer;
     this.onStatus = options.onStatus || (() => {});
     this.onPermission = options.onPermission || (async () => {});
+    this.onConfirm = options.onConfirm || (async () => {});
     this.onArtifactsChange = options.onArtifactsChange || (() => {});
     this.replaying = false;
     this._resetState();
@@ -142,9 +143,17 @@ export class Transcript {
   }
 
   ensureNewAssistantContext() {
+    // Only the newest answer can be confirmed: the session endpoint promotes
+    // the latest successful run, so an older button could settle the wrong one.
+    this._dropConfirmButton(this.assistant);
     this.assistant = null;
     this.currentTurn = null;
     this.pendingPermissionBlocks.clear();
+  }
+
+  _dropConfirmButton(assistant) {
+    if (!assistant || !assistant.el) return;
+    assistant.el.querySelector("[data-confirm-answer]")?.remove();
   }
 
   handleEvent(event) {
@@ -187,6 +196,11 @@ export class Transcript {
       case "final_response":
         this._handleFinalResponse(event);
         break;
+      case "progress":
+        this._addMeta(event.detail || `已执行 ${event.tool_count || 0} 次工具调用`, {
+          iconName: "info",
+        });
+        break;
       case "file_ready":
         this._handleFileReady(event);
         break;
@@ -224,6 +238,12 @@ export class Transcript {
     const el = document.createElement("div");
     el.className = "msg assistant";
     el.dataset.assistantKey = key;
+    const confirmButton = this.replaying
+      ? ""
+      : `<button class="answer-action-btn" type="button" data-confirm-answer disabled>${icon(
+          "check",
+          13
+        )}<span>确认正确</span></button>`;
     el.innerHTML = `
       <div class="assistant-avatar" aria-hidden="true">悟</div>
       <div class="assistant-body">
@@ -238,6 +258,7 @@ export class Transcript {
         <div class="assistant-blocks"></div>
         <div class="answer-actions" hidden>
           <span class="answer-stats" data-answer-stats hidden></span>
+          ${confirmButton}
           <button class="answer-action-btn" type="button" data-copy-answer>${icon("copy", 13)}<span>复制回答</span></button>
         </div>
       </div>
@@ -655,6 +676,8 @@ export class Transcript {
     }
     assistant.running = false;
     assistant.finished = true;
+    const confirmBtn = assistant.el.querySelector("[data-confirm-answer]");
+    if (confirmBtn) confirmBtn.disabled = false;
     this.setThinking(false);
     this._collapseTraces();
     this._updateAssistantMeta(assistant);
@@ -944,6 +967,27 @@ export class Transcript {
     }
   }
 
+  async _confirmAssistant(assistant, button) {
+    if (!assistant || !button || button.disabled || this.replaying) return;
+    if (!assistant.finished) {
+      toast("请等本轮回答完成后再确认", "info", 1800);
+      return;
+    }
+    const label = button.querySelector("span");
+    button.disabled = true;
+    if (label) label.textContent = "沉淀中…";
+    try {
+      await this.onConfirm(assistant);
+      button.classList.add("is-confirmed");
+      if (label) label.textContent = "已沉淀";
+      toast("已确认为可信解法，后续同类问题会优先复用", "success", 2200);
+    } catch (error) {
+      button.disabled = false;
+      if (label) label.textContent = "确认正确";
+      toast(error?.message || "沉淀失败，请稍后重试", "danger", 2600);
+    }
+  }
+
   /* ---------------------------------------------------------------------
      Delegated DOM events
      --------------------------------------------------------------------- */
@@ -956,6 +1000,14 @@ export class Transcript {
           const ok = await copyText(code.textContent || "");
           toast(ok ? "代码已复制" : "复制失败", ok ? "success" : "danger", 1800);
         }
+        return;
+      }
+
+      const confirmAnswerBtn = event.target.closest("[data-confirm-answer]");
+      if (confirmAnswerBtn) {
+        const messageEl = confirmAnswerBtn.closest(".msg.assistant");
+        const assistant = this.assistants.get(messageEl?.dataset.assistantKey);
+        await this._confirmAssistant(assistant, confirmAnswerBtn);
         return;
       }
 

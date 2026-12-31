@@ -80,6 +80,11 @@ agent:
   # Conversation limits
   max_turns: 100
   max_tokens_per_session: 1000000
+  # 上下文有效预算（token），压缩在 65% 处触发；0 = 沿用 max_tokens_per_session。
+  context_token_budget: 60000
+  # 过期工具结果早压缩（P2-1）：最近 4 条之外的 role="tool" 结果超过 1200 字符折叠为一行摘要
+  stale_tool_keep_recent: 4
+  stale_tool_min_chars: 1200
 
   # Session budget driving the degradation chain
   # (MODEL_DOWNGRADE -> SKIP_NON_CRITICAL -> REDUCE_CONTEXT -> ABORT).
@@ -152,6 +157,8 @@ tools:
   max_concurrent_tools: 5
   # 单个 MCP 服务器握手超时（秒）
   mcp_connect_timeout_seconds: 10
+  # 单条工具结果回流体积累上限（字符）；结果先按字段精简，超限再头尾截断。
+  max_result_chars: 6000
 
 # ---------------------------------------------------------------------------
 # Permissions & Security
@@ -329,6 +336,10 @@ data:
   catalog_path: "data_catalog/catalog.db"
   # 语义层目录（YAML 指标定义，人可读可版本化）
   semantic_dir: "data_catalog/semantic"
+  # 实体映射 YAML 目录（留空则用 <semantic_dir>/entities）
+  entities_dir: ""
+  # 参数化 SQL 配方目录（留空则用 <catalog_path 所在目录>/recipes）
+  recipes_dir: ""
   # 知识库目录（按数据源分目录存放数据字典/口径文档，热启动时融合）
   knowledge_dir: "knowledge"
   # 大结果落盘目录（> inline_max_rows 行的结果不回流模型）

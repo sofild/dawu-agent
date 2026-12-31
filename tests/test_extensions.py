@@ -19,7 +19,9 @@ from dawu_agent.context.memory import MemoryManager
 from dawu_agent.data.access import TablePolicy
 from dawu_agent.data.dialects import DIALECT_REGISTRY, get_adapter
 from dawu_agent.data.fusion import CrossSourceFusion, FusionSide
+from dawu_agent.data.intent import AnalysisIntent, SourceContext
 from dawu_agent.data.knowledge import KnowledgeBase
+from dawu_agent.data.planner import QueryPlan, build_llm_context
 from dawu_agent.tools.builtin.db_tools import CrossSourceQueryTool
 from evals.golden import KNOWLEDGE_DIR
 from tests.conftest import SOURCE
@@ -93,6 +95,28 @@ class TestCrossSourceLinks:
         assert len(links) == 1 and links[0]["columns_b"] == ["id"] and links[0]["note"] == "updated"
         assert shop.catalog.list_cross_source_links("crm")[0]["id"] == link_id
         assert shop.catalog.list_cross_source_links(status="confirmed") == links
+
+    def test_confirmed_links_visible_in_source_context_and_llm_brief(self, shop):
+        shop.catalog.add_cross_source_link(
+            "crm", "users", ["id"], SOURCE, "customers", ["id"], note="customer master",
+            status="confirmed",
+        )
+        shop.catalog.add_cross_source_link(
+            "other", "x", ["id"], SOURCE, "orders", ["id"],
+            note="unconfirmed-link", status="candidate",
+        )
+        ctx = SourceContext.load(shop.catalog, SOURCE)
+        assert len(ctx.cross_source_links) == 1
+        assert ctx.cross_source_links[0]["note"] == "customer master"
+        plan = QueryPlan(
+            question="q",
+            source=SOURCE,
+            intent=AnalysisIntent(question="q", source=SOURCE),
+            sql=None,
+        )
+        brief = build_llm_context(plan, ctx, shop.semantic)
+        assert "Confirmed cross-source links" in brief and "customer master" in brief
+        assert "unconfirmed-link" not in brief
 
 
 class TestFusion:

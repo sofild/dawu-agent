@@ -55,9 +55,11 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
     # Database access tools: read-only by construction (guarded SELECT only).
     "list_sources", "describe_table", "run_readonly_sql", "search_catalog",
     "profile_column", "data_check_availability", "data_plan_and_execute",
-    "search_knowledge", "lookup_metric", "cross_source_query",
+    "search_knowledge", "lookup_metric", "cross_source_query", "run_query_recipe",
 })
-WRITE_TOOLS: frozenset[str] = frozenset({"file_write", "file_edit", "save_verified_query"})
+WRITE_TOOLS: frozenset[str] = frozenset({
+    "file_write", "file_edit", "save_verified_query", "save_query_recipe",
+})
 EXECUTE_TOOLS: frozenset[str] = frozenset({"bash", "python_execute"})
 # Data-admin actions: they change runtime state (registering a source) or scan
 # a whole database (survey), so they ask even though they are not writes.

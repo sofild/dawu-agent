@@ -37,6 +37,9 @@ class StreamChunk:
     content: str = ""
     tool_call: ToolCall | None = None
     finish_reason: str | None = None  # "stop" | "tool_calls" | "length"
+    # Usage-only final chunk (when the gateway returns stream usage):
+    # prompt_tokens / completion_tokens / total_tokens / cached_tokens.
+    usage: dict[str, int] | None = None
 
 
 @dataclass

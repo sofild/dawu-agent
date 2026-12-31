@@ -91,6 +91,23 @@ class SessionEventLog:
         if hasattr(event, "text"):
             result["text"] = event.text
 
+        # P0 observability fields (latency / token / progress breakdown)
+        for attr in (
+            "llm_ms",
+            "ttft_ms",
+            "tool_ms",
+            "prompt_tokens",
+            "cached_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "duration_ms",
+            "finish_reason",
+            "tool_calls",
+            "tool_count",
+        ):
+            if hasattr(event, attr):
+                result[attr] = getattr(event, attr)
+
         return result
 
     def replay(self) -> list[dict[str, Any]]:

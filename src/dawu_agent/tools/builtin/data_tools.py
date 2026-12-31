@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import html
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -346,14 +347,25 @@ class ReportGenerateTool(Tool):
             "  - subtitle (string, optional): short subtitle / scope line\n"
             "  - sections (array, required): section objects; each has 'heading', 'type' "
             "(text | kpi | table | chart | lineage, default text) and the matching payload:\n"
-            "      * text:   content (markdown-ish text)\n"
+            "      * text:   content (Markdown text: **bold**, lists, headings, `code`, "
+            "links, tables, fenced code blocks; rendered natively in HTML reports). "
+            "Keep it to short conclusion bullets (≤5 bullets, ~300 chars); put the "
+            "numbers into kpi/table sections instead of repeating them in prose.\n"
             "      * kpi:    items=[{label, value, unit?, note?}]\n"
             "      * table:  columns=[...], rows=[[...], ...]\n"
-            "      * chart:  content=strict ECharts JSON option object (no JS functions)\n"
-            "      * lineage: items=[{source, tables?, sql?, note?}]\n"
+            "      * chart:  PREFER data={title?, categories=[...], series=[{name, "
+            "values=[...], type?}], type?, y_axis_name?} (compact values only; the "
+            "server builds the styled ECharts option, colors and labels). Legacy "
+            "content=full ECharts option object (no JS functions) is still accepted.\n"
+            "      * lineage: items=[{source, tables?, sql?, note?}] (keep sql brief)\n"
             "  - format (string, required): 'markdown' or 'html'\n"
             "  - output_path (string, required): Path to save the report. "
             "If only a filename is given, it will be saved under reports/.\n"
+            "  - template (string, optional): name of a saved skeleton under "
+            "data_catalog/report_templates (e.g. library_assessment). With a template you may "
+            "omit sections; the skeleton provides章节结构、KPI 卡片与图表位。\n"
+            "  - params (object, optional): scalar values replacing {{placeholders}} in the "
+            "template (title/subtitle/headings/items included).\n"
             "Returns: Path to generated report"
         )
 
@@ -376,6 +388,14 @@ class ReportGenerateTool(Tool):
                                 "description": "Section payload type (default text)",
                             },
                             "content": {"type": "string"},
+                            "data": {
+                                "type": "object",
+                                "description": (
+                                    "Compact chart payload for type=chart: "
+                                    "{title?, categories: [...], series: [{name, values, "
+                                    "type?}], type?, y_axis_name?}"
+                                ),
+                            },
                             "items": {"type": "array", "items": {"type": "object"}},
                             "columns": {"type": "array", "items": {"type": "string"}},
                             "rows": {"type": "array", "items": {"type": "array"}},
@@ -390,8 +410,16 @@ class ReportGenerateTool(Tool):
                     "description": "Output format",
                 },
                 "output_path": {"type": "string", "description": "Path to save report"},
+                "template": {
+                    "type": "string",
+                    "description": "Saved skeleton name under data_catalog/report_templates",
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Scalar values replacing {{placeholders}} in the template",
+                },
             },
-            "required": ["title", "sections", "format", "output_path"],
+            "required": ["format", "output_path"],
         }
 
     @property
@@ -404,18 +432,44 @@ class ReportGenerateTool(Tool):
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
         try:
-            title = arguments["title"]
+            fmt = str(arguments.get("format", "") or "")
+            output_path = str(arguments.get("output_path", "") or "")
+            if fmt not in {"markdown", "html"}:
+                return ToolResult.error(f"Unknown format: {fmt or '(missing)'}")
+            if not output_path:
+                return ToolResult.error("'output_path' is required.")
+
+            template_name = str(arguments.get("template", "") or "").strip()
+            title = str(arguments.get("title", "") or "")
             subtitle = str(arguments.get("subtitle", "") or "")
-            sections = arguments["sections"]
-            fmt = arguments["format"]
-            output_path = arguments["output_path"]
+            sections = arguments.get("sections")
+            if template_name:
+                loaded = _load_report_template(template_name)
+                if isinstance(loaded, str):
+                    return ToolResult.error(loaded)
+                params = arguments.get("params") or {}
+                if not isinstance(params, dict):
+                    return ToolResult.error("'params' must be an object of scalar values.")
+                rendered = _apply_template_params(
+                    {
+                        "title": title or loaded.get("title", ""),
+                        "subtitle": subtitle or loaded.get("subtitle", ""),
+                        "sections": sections or loaded.get("sections") or [],
+                    },
+                    {str(k): v for k, v in params.items()},
+                )
+                title = str(rendered["title"] or "")
+                subtitle = str(rendered["subtitle"] or "")
+                sections = rendered["sections"]
+            if not title:
+                return ToolResult.error("'title' is required (or provide a template).")
+            if not isinstance(sections, list) or not sections:
+                return ToolResult.error("'sections' is required (or provide a template).")
 
             if fmt == "markdown":
                 content = _render_report_markdown(title, subtitle, sections)
-            elif fmt == "html":
-                content = _render_report_html(title, subtitle, sections)
             else:
-                return ToolResult.error(f"Unknown format: {fmt}")
+                content = _render_report_html(title, subtitle, sections)
 
             out_path = _resolve_output_path(Path(output_path), "reports")
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -430,6 +484,52 @@ class ReportGenerateTool(Tool):
 # ── Report renderer helpers ────────────────────────────────────────────────
 
 
+_REPORT_TEMPLATE_PARAM = re.compile(r"\{\{\s*([A-Za-z_][\w.-]*)\s*\}\}")
+
+
+def _report_templates_dir() -> Path:
+    return Path("data_catalog/report_templates")
+
+
+def _load_report_template(name: str) -> dict[str, Any] | str:
+    """Load a report skeleton: ``{title, subtitle, sections}`` or an error string."""
+    import yaml
+
+    candidate = Path(name)
+    if not candidate.suffix:
+        candidate = _report_templates_dir() / f"{name}.yaml"
+        if not candidate.exists():
+            available = sorted(p.stem for p in _report_templates_dir().glob("*.yaml"))
+            return (
+                f"report template '{name}' not found"
+                + (f"（可用: {', '.join(available)}）" if available else "")
+            )
+    if not candidate.exists():
+        return f"report template file not found: {candidate}"
+    try:
+        data = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
+    except (yaml.YAMLError, OSError) as e:  # noqa: BLE001 - surfaced to the model
+        return f"report template '{name}' is unreadable: {e}"
+    if not isinstance(data, dict):
+        return f"report template '{name}' must be a mapping"
+    return data
+
+
+def _apply_template_params(obj: Any, params: dict[str, Any]) -> Any:
+    """Replace ``{{key}}`` placeholders in every string of a template skeleton."""
+    if isinstance(obj, str):
+        def _sub(match: re.Match[str]) -> str:
+            key = match.group(1)
+            return str(params[key]) if key in params else match.group(0)
+
+        return _REPORT_TEMPLATE_PARAM.sub(_sub, obj)
+    if isinstance(obj, list):
+        return [_apply_template_params(item, params) for item in obj]
+    if isinstance(obj, dict):
+        return {key: _apply_template_params(value, params) for key, value in obj.items()}
+    return obj
+
+
 def _section_type(section: dict[str, Any]) -> str:
     value = str(section.get("type", "text") or "text").lower()
     return value if value in {"text", "kpi", "table", "chart", "lineage"} else "text"
@@ -439,8 +539,97 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+_CHART_PALETTE = (
+    "#2f6fb3",
+    "#c9d6e5",
+    "#4a8cc7",
+    "#d9534f",
+    "#3f9d7a",
+    "#8b5cf6",
+)
+
+
+def _build_chart_option(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Assemble a styled ECharts option from compact ``data`` (P3-1).
+
+    The model only needs to emit ``categories`` + per-series ``values`` (plus
+    optional title/type/axis name); colors, labels, grid and legend are filled
+    here on the server. Returns None when the payload is unusable.
+    """
+    raw_categories = data.get("categories")
+    raw_series = data.get("series")
+    if not isinstance(raw_categories, list) or not isinstance(raw_series, list):
+        return None
+    categories = [str(c) for c in raw_categories]
+    if not categories or not raw_series:
+        return None
+
+    series: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_series):
+        if not isinstance(item, dict):
+            continue
+        values = item.get("values")
+        if not isinstance(values, list):
+            continue
+        kind = str(item.get("type", "") or data.get("type", "") or "bar").lower()
+        if kind not in ("bar", "line", "pie"):
+            kind = "bar"
+        entry: dict[str, Any] = {
+            "name": str(item.get("name", "") or f"系列{index + 1}"),
+            "type": kind,
+            "data": values,
+            "itemStyle": {"color": _CHART_PALETTE[index % len(_CHART_PALETTE)]},
+        }
+        if kind in ("bar", "line"):
+            entry["label"] = {"show": True, "position": "top", "fontSize": 10}
+        series.append(entry)
+    if not series:
+        return None
+
+    option: dict[str, Any] = {
+        "tooltip": {"trigger": "axis" if series[0]["type"] != "pie" else "item"},
+        "series": series,
+    }
+    title = str(data.get("title", "") or "").strip()
+    if title:
+        option["title"] = {"text": title}
+
+    if series[0]["type"] != "pie":
+        option["xAxis"] = {
+            "type": "category",
+            "data": categories,
+            "axisLabel": {
+                "interval": 0,
+                "rotate": 30 if len(categories) > 6 else 0,
+                "fontSize": 10,
+            },
+        }
+        y_axis: dict[str, Any] = {"type": "value"}
+        y_name = str(data.get("y_axis_name", "") or "").strip()
+        if y_name:
+            y_axis["name"] = y_name
+        option["yAxis"] = y_axis
+        option["grid"] = {"left": 60, "right": 30, "bottom": 60, "top": 50}
+        if len(series) > 1:
+            option["legend"] = {
+                "data": [item["name"] for item in series],
+                "top": 30,
+            }
+    return option
+
+
 def _chart_option(section: dict[str, Any]) -> dict[str, Any] | None:
-    """Parse a section's chart payload (object or JSON string) into a dict."""
+    """Parse a section's chart payload into a dict.
+
+    P3-1 compact form: ``data={categories, series=[{name, values, type?}]}``
+    is assembled server-side. Legacy form: ``content`` holds a full ECharts
+    option (object or JSON string).
+    """
+    compact = section.get("data")
+    if isinstance(compact, dict):
+        built = _build_chart_option(compact)
+        if built is not None:
+            return built
     raw = section.get("content")
     if isinstance(raw, dict):
         return raw
@@ -451,6 +640,35 @@ def _chart_option(section: dict[str, Any]) -> dict[str, Any] | None:
             return None
         return parsed if isinstance(parsed, dict) else None
     return None
+
+
+def _chart_table_data(section: dict[str, Any]) -> tuple[list[Any], list[Any]]:
+    """Columns/rows backing a chart's fallback table (compact or explicit)."""
+    columns = _as_list(section.get("columns"))
+    rows = _as_list(section.get("rows"))
+    if columns or rows:
+        return columns, rows
+    compact = section.get("data")
+    if not isinstance(compact, dict):
+        return [], []
+    categories = _as_list(compact.get("categories"))
+    series = [
+        item for item in _as_list(compact.get("series"))
+        if isinstance(item, dict) and isinstance(item.get("values"), list)
+    ]
+    if not categories or not series:
+        return [], []
+    table_columns = ["类别"] + [
+        str(item.get("name", "") or f"系列{index + 1}") for index, item in enumerate(series)
+    ]
+    table_rows: list[list[Any]] = []
+    for row_index, category in enumerate(categories):
+        row: list[Any] = [category]
+        for item in series:
+            values = item["values"]
+            row.append(values[row_index] if row_index < len(values) else "—")
+        table_rows.append(row)
+    return table_columns, table_rows
 
 
 def _render_report_markdown(title: str, subtitle: str, sections: list[dict[str, Any]]) -> str:
@@ -533,7 +751,25 @@ background:var(--accent);}
 .kpi .value{font-size:24px;font-weight:700;color:var(--accent);margin-top:4px;}
 .kpi .unit{font-size:13px;font-weight:500;color:var(--muted);margin-left:4px;}
 .kpi .note{font-size:12px;color:var(--muted);margin-top:4px;}
-.rich-text p{margin:0 0 8px;} .rich-text ul{margin:4px 0 8px;padding-left:20px;}
+.rich-text p{margin:0 0 8px;}
+.rich-text h3,.rich-text h4,.rich-text h5,.rich-text h6{margin:14px 0 8px;
+font-size:15px;color:var(--ink);}
+.rich-text strong{font-weight:700;color:#111827;}
+.rich-text del{opacity:.65;}
+.rich-text ul,.rich-text ol{margin:4px 0 8px;padding-left:22px;}
+.rich-text li{margin:2px 0;}
+.rich-text blockquote{margin:8px 0;padding:6px 12px;border-left:3px solid #bfdbfe;
+background:#f8fafc;color:#374151;}
+.rich-text hr{border:none;border-top:1px solid var(--line);margin:12px 0;}
+.rich-text code.inline-code{background:#f1f5f9;border-radius:5px;padding:1px 5px;
+font-size:12.5px;font-family:Consolas,Menlo,monospace;}
+.rich-text .code-block{background:#f8fafc;border:1px solid var(--line);border-radius:10px;
+margin:8px 0;overflow:hidden;}
+.rich-text .code-block-head{padding:5px 12px;font-size:11.5px;color:var(--muted);
+border-bottom:1px solid var(--line);}
+.rich-text .code-block pre{margin:0;padding:10px 12px;overflow-x:auto;font-size:12.5px;
+font-family:Consolas,Menlo,monospace;line-height:1.55;}
+.rich-text table.data-table{margin:8px 0;}
 table.data-table{width:100%;border-collapse:collapse;font-size:13.5px;}
 table.data-table th{background:var(--accent-soft);text-align:left;padding:9px 10px;
 border-bottom:2px solid #bfdbfe;color:#1e3a8a;font-weight:600;}
@@ -569,28 +805,241 @@ _HTML_SCRIPT = """
 """
 
 
-def _render_text_html(content: str) -> str:
-    """Render plain text/markdown-ish content as escaped paragraphs and bullets."""
-    blocks: list[str] = []
-    bullets: list[str] = []
-    for raw_line in str(content or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            if bullets:
-                blocks.append("<ul>" + "".join(bullets) + "</ul>")
-                bullets = []
-            continue
-        if line.startswith("- ") or line.startswith("* "):
-            bullets.append(f"<li>{_html_escape(line[2:].strip())}</li>")
+_MD_ALLOWED_LINK_RE = re.compile(r"^(https?://|mailto:)", re.IGNORECASE)
+_MD_FENCE_RE = re.compile(r"^(`{3,}|~{3,})\s*([\w.+-]*)\s*$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_HR_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
+_MD_QUOTE_RE = re.compile(r"^>\s?")
+_MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
+_MD_OL_RE = re.compile(r"^\s*(\d+)\.\s+(.*)$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _render_inline_markdown(value: Any) -> str:
+    """Escape raw HTML first, then apply a safe subset of inline Markdown.
+
+    Supports ``code``, [links](https://...), **bold**, __bold__, ~~strike~~ and
+    *italic*. Only http(s)/mailto links are kept; everything else stays escaped.
+    """
+    raw = "" if value is None else str(value)
+    if not raw:
+        return ""
+    tokens: list[str] = []
+
+    def stash(fragment: str) -> str:
+        tokens.append(fragment)
+        return f"\u0000{len(tokens) - 1}\u0000"
+
+    raw = raw.replace("\u0000", "")
+    raw = re.sub(
+        r"`([^`\n]+)`",
+        lambda m: stash(f'<code class="inline-code">{_html_escape(m.group(1))}</code>'),
+        raw,
+    )
+
+    def replace_link(match: re.Match[str]) -> str:
+        label, url = match.group(1), match.group(2)
+        if not _MD_ALLOWED_LINK_RE.match(url):
+            return label
+        return stash(
+            f'<a href="{_html_escape(url)}" target="_blank" rel="noopener noreferrer">'
+            f"{_render_inline_markdown(label)}</a>"
+        )
+
+    raw = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", replace_link, raw)
+    escaped = _html_escape(raw)
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"__([^_]+)__", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"~~([^~]+)~~", r"<del>\1</del>", escaped)
+    escaped = re.sub(r"(^|[^*])\*([^*\n]+)\*(?!\*)", r"\1<em>\2</em>", escaped)
+    return re.sub(
+        r"\u0000(\d+)\u0000",
+        lambda m: tokens[int(m.group(1))] if int(m.group(1)) < len(tokens) else "",
+        escaped,
+    )
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in text.split("|")]
+
+
+def _md_table_alignments(separator_line: str, count: int) -> list[str]:
+    cells = _split_md_table_row(separator_line)
+    aligns: list[str] = []
+    for index in range(count):
+        cell = cells[index] if index < len(cells) else ""
+        if cell.startswith(":") and cell.endswith(":"):
+            aligns.append("center")
+        elif cell.endswith(":"):
+            aligns.append("right")
         else:
-            if bullets:
-                blocks.append("<ul>" + "".join(bullets) + "</ul>")
-                bullets = []
-            text = line.lstrip("# ").strip()
-            blocks.append(f"<p>{_html_escape(text)}</p>")
-    if bullets:
-        blocks.append("<ul>" + "".join(bullets) + "</ul>")
-    return f'<div class="rich-text">{"".join(blocks)}</div>'
+            aligns.append("left")
+    return aligns
+
+
+def _render_md_table(header_line: str, separator_line: str, body_lines: list[str]) -> str:
+    headers = _split_md_table_row(header_line)
+    aligns = _md_table_alignments(separator_line, len(headers))
+    head_html = "".join(
+        f'<th style="text-align:{aligns[index]}">{_render_inline_markdown(cell)}</th>'
+        for index, cell in enumerate(headers)
+    )
+    body_html = "".join(
+        "<tr>"
+        + "".join(
+            f'<td style="text-align:{aligns[index]}">{_render_inline_markdown(cell)}</td>'
+            for index, cell in enumerate(_split_md_table_row(row)[: len(headers)])
+        )
+        + "</tr>"
+        for row in body_lines
+    )
+    return (
+        '<div style="overflow-x:auto"><table class="data-table">'
+        f"<thead><tr>{head_html}</tr></thead><tbody>{body_html}</tbody></table></div>"
+    )
+
+
+def _md_is_block_start(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    if (
+        _MD_FENCE_RE.match(line)
+        or _MD_HEADING_RE.match(line)
+        or _MD_HR_RE.match(line)
+        or _MD_QUOTE_RE.match(line)
+        or _MD_UL_RE.match(line)
+        or _MD_OL_RE.match(line)
+    ):
+        return True
+    return (
+        "|" in line
+        and index + 1 < len(lines)
+        and bool(_MD_TABLE_SEP_RE.match(lines[index + 1]))
+    )
+
+
+def _render_md_list(lines: list[str], start_index: int) -> tuple[str, int]:
+    first = lines[start_index]
+    ordered = bool(_MD_OL_RE.match(first))
+    start_number = int(_MD_OL_RE.match(first).group(1)) if ordered else 1
+    items: list[str] = []
+    i = start_index
+    while i < len(lines):
+        current = lines[i]
+        if not current.strip():
+            break
+        ul_match = _MD_UL_RE.match(current)
+        ol_match = _MD_OL_RE.match(current)
+        if ordered and ol_match:
+            items.append(ol_match.group(2).strip())
+            i += 1
+            continue
+        if not ordered and ul_match:
+            items.append(ul_match.group(1).strip())
+            i += 1
+            continue
+        if ul_match or ol_match:
+            break
+        if items and re.match(r"^\s{2,}\S", current):
+            items[-1] += " " + current.strip()
+            i += 1
+            continue
+        break
+    tag = "ol" if ordered else "ul"
+    start = f' start="{start_number}"' if ordered and start_number != 1 else ""
+    body = "".join(f"<li>{_render_inline_markdown(item)}</li>" for item in items)
+    return f"<{tag}{start}>{body}</{tag}>", i
+
+
+def _render_markdown_blocks(content: str) -> str:
+    """Render a Markdown-ish string to safe HTML (raw HTML always escaped)."""
+    lines = str(content or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    parts: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+
+        fence = _MD_FENCE_RE.match(line)
+        if fence:
+            marker = fence.group(1)[0]
+            language = fence.group(2) or "code"
+            code: list[str] = []
+            i += 1
+            close_re = re.compile(rf"^{re.escape(marker)}{{3,}}\s*$")
+            while i < len(lines) and not close_re.match(lines[i]):
+                code.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            parts.append(
+                '<div class="code-block">'
+                f'<div class="code-block-head"><span>{_html_escape(language)}</span></div>'
+                f"<pre><code>{_html_escape(chr(10).join(code))}</code></pre></div>"
+            )
+            continue
+
+        heading = _MD_HEADING_RE.match(line)
+        if heading:
+            level = min(6, len(heading.group(1)) + 2)
+            parts.append(
+                f"<h{level}>{_render_inline_markdown(heading.group(2))}</h{level}>"
+            )
+            i += 1
+            continue
+
+        if _MD_HR_RE.match(line):
+            parts.append("<hr />")
+            i += 1
+            continue
+
+        if _MD_QUOTE_RE.match(line):
+            quote_lines: list[str] = []
+            while i < len(lines) and _MD_QUOTE_RE.match(lines[i]):
+                quote_lines.append(_MD_QUOTE_RE.sub("", lines[i]))
+                i += 1
+            parts.append(f"<blockquote>{_render_markdown_blocks(chr(10).join(quote_lines))}</blockquote>")
+            continue
+
+        if (
+            "|" in line
+            and i + 1 < len(lines)
+            and _MD_TABLE_SEP_RE.match(lines[i + 1])
+        ):
+            header_line, separator_line = line, lines[i + 1]
+            body_lines: list[str] = []
+            i += 2
+            while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+                body_lines.append(lines[i])
+                i += 1
+            parts.append(_render_md_table(header_line, separator_line, body_lines))
+            continue
+
+        if _MD_UL_RE.match(line) or _MD_OL_RE.match(line):
+            list_html, i = _render_md_list(lines, i)
+            parts.append(list_html)
+            continue
+
+        paragraph: list[str] = []
+        while i < len(lines) and lines[i].strip() and not _md_is_block_start(lines, i):
+            paragraph.append(_render_inline_markdown(lines[i].strip()))
+            i += 1
+        if paragraph:
+            parts.append(f"<p>{'<br />'.join(paragraph)}</p>")
+        else:
+            i += 1
+    return "".join(parts)
+
+
+def _render_text_html(content: str) -> str:
+    """Render Markdown-ish text section content (bold/lists/headings/code/tables)."""
+    return f'<div class="rich-text">{_render_markdown_blocks(content)}</div>'
 
 
 def _render_kpi_html(items: list[Any]) -> str:
@@ -601,12 +1050,12 @@ def _render_kpi_html(items: list[Any]) -> str:
         unit = str(item.get("unit", "") or "")
         cards.append(
             '<div class="kpi">'
-            f'<div class="label">{_html_escape(item.get("label", ""))}</div>'
-            f'<div class="value">{_html_escape(item.get("value", ""))}'
-            + (f'<span class="unit">{_html_escape(unit)}</span>' if unit else "")
+            f'<div class="label">{_render_inline_markdown(item.get("label", ""))}</div>'
+            f'<div class="value">{_render_inline_markdown(item.get("value", ""))}'
+            + (f'<span class="unit">{_render_inline_markdown(unit)}</span>' if unit else "")
             + "</div>"
             + (
-                f'<div class="note">{_html_escape(item["note"])}</div>'
+                f'<div class="note">{_render_inline_markdown(item["note"])}</div>'
                 if item.get("note")
                 else ""
             )
@@ -616,13 +1065,12 @@ def _render_kpi_html(items: list[Any]) -> str:
 
 
 def _render_table_html(columns: list[Any], rows: list[Any]) -> str:
-    header = "".join(f"<th>{_html_escape(col)}</th>" for col in columns)
+    header = "".join(f"<th>{_render_inline_markdown(col)}</th>" for col in columns)
     body_rows = []
     for row in rows:
         cells = row if isinstance(row, list) else [row]
-        body_rows.append(
-            "<tr>" + "".join(f"<td>{_html_escape(cell)}</td>" for cell in cells) + "</tr>"
-        )
+        cells_html = "".join(f"<td>{_render_inline_markdown(cell)}</td>" for cell in cells)
+        body_rows.append(f"<tr>{cells_html}</tr>")
     return (
         '<div style="overflow-x:auto"><table class="data-table">'
         f"<thead><tr>{header}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
@@ -631,9 +1079,8 @@ def _render_table_html(columns: list[Any], rows: list[Any]) -> str:
 
 def _render_chart_html(section: dict[str, Any], index: int) -> str:
     option = _chart_option(section)
-    fallback = _render_table_html(
-        _as_list(section.get("columns")), _as_list(section.get("rows"))
-    )
+    columns, rows = _chart_table_data(section)
+    fallback = _render_table_html(columns, rows)
     if option is None:
         return fallback
     payload = json.dumps(option, ensure_ascii=False).replace("</", "<\\/")
@@ -650,17 +1097,19 @@ def _render_lineage_html(items: list[Any]) -> str:
     blocks = []
     for item in items:
         if not isinstance(item, dict):
-            blocks.append(f"<div class=\"prov-item\">{_html_escape(item)}</div>")
+            blocks.append(f"<div class=\"prov-item\">{_render_inline_markdown(item)}</div>")
             continue
         parts = []
         if item.get("source"):
-            parts.append(f"<div><strong>数据源：</strong>{_html_escape(item['source'])}</div>")
+            parts.append(
+                f"<div><strong>数据源：</strong>{_render_inline_markdown(item['source'])}</div>"
+            )
         if item.get("tables"):
             tables = item["tables"]
             text = ", ".join(map(str, tables)) if isinstance(tables, list) else str(tables)
-            parts.append(f"<div><strong>来源表：</strong>{_html_escape(text)}</div>")
+            parts.append(f"<div><strong>来源表：</strong>{_render_inline_markdown(text)}</div>")
         if item.get("note"):
-            parts.append(f"<div><strong>口径：</strong>{_html_escape(item['note'])}</div>")
+            parts.append(f"<div><strong>口径：</strong>{_render_inline_markdown(item['note'])}</div>")
         if item.get("sql"):
             parts.append(f"<pre>{_html_escape(item['sql'])}</pre>")
         blocks.append(f'<div class="prov-item">{"".join(parts)}</div>')
@@ -672,7 +1121,7 @@ def _render_report_html(title: str, subtitle: str, sections: list[dict[str, Any]
     body: list[str] = []
     provenance: list[str] = []
     for index, section in enumerate(sections):
-        heading = _html_escape(section.get("heading", ""))
+        heading = _render_inline_markdown(section.get("heading", ""))
         kind = _section_type(section)
         if kind == "lineage":
             provenance.append(f"<h3 style=\"font-size:13px\">{heading}</h3>")
@@ -697,7 +1146,9 @@ def _render_report_html(title: str, subtitle: str, sections: list[dict[str, Any]
             + "".join(provenance)
             + "</details>"
         )
-    subtitle_html = f'<p class="subtitle">{_html_escape(subtitle)}</p>' if subtitle else ""
+    subtitle_html = (
+        f'<p class="subtitle">{_render_inline_markdown(subtitle)}</p>' if subtitle else ""
+    )
     # Load ECharts from the Web workbench so live preview renders charts; an
     # offline copy simply keeps the data tables and the fallback <details>.
     return (

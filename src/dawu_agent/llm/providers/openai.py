@@ -18,6 +18,55 @@ from dawu_agent.llm.base import (
 from dawu_agent.llm.token_counter import UnifiedTokenCounter
 
 
+def _extract_usage(usage: Any) -> dict[str, int] | None:
+    """Normalize an OpenAI usage object (stream or non-stream) into a dict."""
+    if usage is None:
+        return None
+    data: dict[str, int] = {}
+    for key, attr in (
+        ("prompt_tokens", "prompt_tokens"),
+        ("completion_tokens", "completion_tokens"),
+        ("total_tokens", "total_tokens"),
+    ):
+        value = getattr(usage, attr, None)
+        if value is None and isinstance(usage, dict):
+            value = usage.get(attr)
+        if value is not None:
+            data[key] = int(value)
+    # Cached prompt tokens: OpenAI reports prompt_tokens_details.cached_tokens;
+    # some gateways use prompt_cache_hit_tokens (DeepSeek style).
+    details = getattr(usage, "prompt_tokens_details", None)
+    if details is None and isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+    cached = None
+    if details is not None:
+        cached = (
+            details.get("cached_tokens")
+            if isinstance(details, dict)
+            else getattr(details, "cached_tokens", None)
+        )
+    if cached is None:
+        cached = getattr(usage, "prompt_cache_hit_tokens", None)
+        if cached is None and isinstance(usage, dict):
+            cached = usage.get("prompt_cache_hit_tokens")
+    if cached is not None:
+        data["cached_tokens"] = int(cached)
+    # Reasoning tokens (thinking models): completion_tokens_details.reasoning_tokens
+    comp_details = getattr(usage, "completion_tokens_details", None)
+    if comp_details is None and isinstance(usage, dict):
+        comp_details = usage.get("completion_tokens_details")
+    reasoning = None
+    if comp_details is not None:
+        reasoning = (
+            comp_details.get("reasoning_tokens")
+            if isinstance(comp_details, dict)
+            else getattr(comp_details, "reasoning_tokens", None)
+        )
+    if reasoning is not None:
+        data["reasoning_tokens"] = int(reasoning)
+    return data or None
+
+
 class OpenAIClient(ILLMClient):
     """OpenAI API client with lazy SDK loading."""
 
@@ -182,15 +231,25 @@ class OpenAIClient(ILLMClient):
 
         if tools:
             kwargs["tools"] = tools
-
-        stream = await self._client.chat.completions.create(**kwargs)
+        # Ask for the usage-only trailing chunk; gateways that reject the
+        # parameter are retried once without it.
+        try:
+            stream = await self._client.chat.completions.create(
+                stream_options={"include_usage": True}, **kwargs
+            )
+        except Exception:
+            stream = await self._client.chat.completions.create(**kwargs)
 
         current_tool_calls: dict[str, dict[str, Any]] = {}
 
         async for chunk in stream:
             if not chunk.choices:
                 # Some streaming chunks (e.g. final usage-only chunks from
-                # third-party OpenAI-compatible APIs) carry no choices.
+                # third-party OpenAI-compatible APIs) carry no choices but
+                # may carry token usage — forward it so the agent can log it.
+                usage = _extract_usage(getattr(chunk, "usage", None))
+                if usage:
+                    yield StreamChunk(usage=usage)
                 continue
 
             delta = chunk.choices[0].delta
@@ -235,6 +294,9 @@ class OpenAIClient(ILLMClient):
                 elif finish == "length":
                     reason = "length"
                 yield StreamChunk(finish_reason=reason)
+                usage = _extract_usage(getattr(chunk, "usage", None))
+                if usage:
+                    yield StreamChunk(usage=usage)
 
     def count_tokens(self, messages: list[Message]) -> int:
         """Estimate token count."""

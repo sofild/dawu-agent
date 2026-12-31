@@ -191,6 +191,15 @@ class AgentConfig(BaseSettings):
         "local": "local",
     })
 
+    # 压缩阈值：上下文有效预算（token），用于决定“何时开始压缩历史”。
+    # 0 表示沿用 max_tokens_per_session（兼容旧配置）。
+    context_token_budget: int = 0
+
+    # P2-1 过期工具结果早压缩：仅在最近 N 条消息之外、且单条超过 min_chars 时
+    # 才把 role="tool" 结果折叠为一行摘要。
+    stale_tool_keep_recent: int = 4
+    stale_tool_min_chars: int = 1200
+
 
 class ToolsConfig(BaseSettings):
     """Tool registry and MCP server configuration (``tools:`` in YAML).
@@ -207,6 +216,8 @@ class ToolsConfig(BaseSettings):
     # Upper bound for one MCP server handshake; a server that never answers
     # must not block agent start-up.
     mcp_connect_timeout_seconds: float = 10.0
+    # P2-2 单条工具结果回流体积累上限（字符）；结果先按字段精简，超限再头尾截断。
+    max_result_chars: int = 6000
 
 
 class PermissionsSettings(BaseSettings):
@@ -315,6 +326,10 @@ class DataConfig(BaseSettings):
     sources: list[DataSourceConfig] = Field(default_factory=list)
     catalog_path: str = "data_catalog/catalog.db"
     semantic_dir: str = "data_catalog/semantic"
+    # 实体映射 YAML 目录（默认 <semantic_dir>/entities）
+    entities_dir: str = ""
+    # 参数化 SQL 配方目录（默认 <catalog_path 所在目录>/recipes）
+    recipes_dir: str = ""
     knowledge_dir: str = "knowledge"
     # Directory where oversized query results are spilled (never fed back to
     # the LLM verbatim — only a summary + file link is returned).

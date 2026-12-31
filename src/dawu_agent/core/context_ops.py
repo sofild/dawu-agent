@@ -416,3 +416,84 @@ def format_messages_for_dspy(messages: list[Message]) -> str:
         parts.append("\n" + "\n".join(summary_block))
 
     return "\n".join(parts)
+
+
+# ── Stale tool-result digest (early compaction) ───────────────────────────
+
+_DIGEST_PREFIX = "[digest]"
+
+
+def _one_line(text: str, limit: int) -> str:
+    flat = " ".join((text or "").split())
+    if len(flat) > limit:
+        return flat[: limit - 1] + "…"
+    return flat
+
+
+def _digest_tool_result(content: str, max_chars: int) -> str:
+    """Build a one-line digest of a tool result (JSON dict or plain text)."""
+    try:
+        data = json.loads(content)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        data = None
+
+    if isinstance(data, dict):
+        bits: list[str] = []
+        if "row_count" in data:
+            bits.append(f"rows={data['row_count']}")
+        if "run_id" in data:
+            bits.append(f"run_id={data['run_id']}")
+        summary = data.get("summary")
+        if summary:
+            bits.append(f"summary={_one_line(str(summary), 80)}")
+        preview = data.get("preview")
+        if isinstance(preview, str) and preview:
+            lines = [ln for ln in preview.splitlines() if ln.strip() and "<<<" not in ln]
+            head = " | ".join(lines[:3])
+            if head:
+                bits.append(f"head={_one_line(head, 120)}")
+        if data.get("csv_path"):
+            bits.append(f"csv={data['csv_path']}")
+        if bits:
+            body = "; ".join(bits)
+            text = f"{_DIGEST_PREFIX} {body}"
+            if len(text) > max_chars:
+                text = text[: max_chars - 1] + "…"
+            return text
+
+    body = _one_line(content, max(max_chars - len(_DIGEST_PREFIX) - 1, 20))
+    return f"{_DIGEST_PREFIX} {body}"
+
+
+def digest_stale_tool_results(
+    messages: list[Message],
+    keep_recent: int = 4,
+    min_chars: int = 1200,
+    max_chars: int = 300,
+) -> list[Message]:
+    """Replace stale (non-recent) oversized ``tool`` results with one-line digests.
+
+    Only messages earlier than the last ``keep_recent`` messages are touched,
+    and only those longer than ``min_chars`` that are not already digests.
+    Message count and ``tool_call_id`` stay intact so tool-call pairing rules
+    still hold; a new list is returned (the input is not mutated).
+    """
+    if not messages:
+        return messages
+
+    cutoff = max(len(messages) - keep_recent, 0)
+    changed = False
+    result: list[Message] = []
+    for i, msg in enumerate(messages):
+        if (
+            i < cutoff
+            and msg.role == "tool"
+            and msg.content
+            and len(msg.content) > min_chars
+            and not msg.content.startswith(_DIGEST_PREFIX)
+        ):
+            result.append(replace(msg, content=_digest_tool_result(msg.content, max_chars)))
+            changed = True
+        else:
+            result.append(msg)
+    return result if changed else messages

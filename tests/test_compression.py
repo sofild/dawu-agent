@@ -36,6 +36,19 @@ def _count(messages):
     return sum(len(m.content or "") // 4 for m in messages)
 
 
+class TestTokenEstimate:
+    def test_cjk_chars_are_not_underestimated(self):
+        from dawu_agent.llm.token_counter import UnifiedTokenCounter
+
+        counter = UnifiedTokenCounter()
+        # 一个不命中 tiktoken 的模型名 → 走启发式估算
+        zh = counter.count("武汉大学图书馆建设情况统计", "unknown-model")
+        ascii_text = counter.count("abcd", "unknown-model")
+        # 12 个中文字符应接近 12 token，而不是 12/4=3
+        assert zh >= 10
+        assert ascii_text == 1
+
+
 class TestMask:
     async def test_masks_long_tool_results_and_marks_them(self):
         strategy = MaskStrategy(_count, threshold=100)
@@ -107,8 +120,12 @@ class TestAutocompact:
         assert result is not None
         assert result.level_used == 4
         assert llm.call_count == 1  # plain chat fallback used, awaited not blocked
-        assert "SUMMARY" in result.messages[0].content
-        assert result.messages[0].role == "user"
+        # P2-3: system prompt is preserved; digest stays a user message.
+        assert result.messages[0].role == "system"
+        assert result.messages[0].content == "SYS"
+        digest = result.messages[1]
+        assert "SUMMARY" in digest.content
+        assert digest.role == "user"
 
 
 class TestPipeline:

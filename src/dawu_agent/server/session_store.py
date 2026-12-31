@@ -22,6 +22,7 @@ from dawu_agent.server.files import (
 WEB_SESSION_PREFIX = "web-"
 _SESSION_ID_RE = re.compile(r"^web-[A-Za-z0-9_-]{6,64}$")
 _MAX_REPLAY_EVENTS = 5000
+_RUN_ID_RE = re.compile(r'"run_id"\s*:\s*(\d+)')
 
 
 def is_valid_session_id(session_id: str) -> bool:
@@ -65,6 +66,43 @@ def _read_events(path: Path, limit: int | None = None) -> tuple[list[dict[str, A
     if limit is not None and len(events) > limit:
         return events[-limit:], True
     return events, False
+
+
+def _find_run_id(payload: Any, depth: int = 0) -> int | None:
+    """Pick the first positive ``run_id`` scalar carried by a payload."""
+    if depth > 6:
+        return None
+    if isinstance(payload, dict):
+        value = payload.get("run_id")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        children = list(payload.values())
+    elif isinstance(payload, list):
+        children = payload
+    else:
+        return None
+    for child in children:
+        found = _find_run_id(child, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
+def _run_id_from_content(content: Any) -> int | None:
+    """Ledger id of a tool result, tolerating slimmed or truncated JSON text."""
+    if isinstance(content, (dict, list)):
+        return _find_run_id(content)
+    text = str(content or "")
+    if not text:
+        return None
+    try:
+        found = _find_run_id(json.loads(text))
+    except (json.JSONDecodeError, ValueError):
+        found = None
+    if found is not None:
+        return found
+    match = _RUN_ID_RE.search(text)
+    return int(match.group(1)) if match else None
 
 
 class SessionStore:
@@ -170,3 +208,29 @@ class SessionStore:
             "artifacts": artifacts,
             "truncated": truncated,
         }
+
+    def last_query_run(self, session_id: str) -> dict[str, Any] | None:
+        """Latest successful query run referenced by a session, with its question.
+
+        Tool results are JSON text; the ledger id is read from the payload (a
+        ``run_id`` scalar at any depth), so this view needs no tool names.  The
+        question is the user message that opened that turn.
+        """
+        path = self._path(session_id)
+        if path is None or not path.is_file():
+            return None
+        events, _ = _read_events(path)
+        for index in range(len(events) - 1, -1, -1):
+            event = events[index]
+            if event.get("type") != "tool_result" or event.get("is_error"):
+                continue
+            run_id = _run_id_from_content(event.get("content"))
+            if run_id is None:
+                continue
+            question = ""
+            for earlier in reversed(events[:index]):
+                if earlier.get("type") == "user_message":
+                    question = _clean_text(earlier.get("content"))
+                    break
+            return {"run_id": run_id, "question": question}
+        return None

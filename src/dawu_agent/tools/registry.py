@@ -188,8 +188,11 @@ class ToolRegistry:
     def render_result(self, result: ToolResult, max_chars: int | None = None) -> str:
         """Render a tool result as bounded text for the LLM / event stream.
 
-        dict/list data is JSON-serialized (never Python repr) and then
-        head+tail truncated to ``max_chars`` like string results.
+        dict/list data is JSON-serialized (never Python repr). Oversized dict
+        payloads are slimmed field-by-field first (long ``preview`` /
+        ``summary`` / ``sql`` strings) so the JSON stays parseable and keeps
+        its scalar metadata (row_count / run_id / csv_path ...); only if that
+        is not enough is the text head+tail truncated.
         """
         if isinstance(result.data, str):
             text = result.data
@@ -200,10 +203,66 @@ class ToolRegistry:
         limit = max_chars or self._max_result_chars
         if len(text) <= limit:
             return text
+
+        if isinstance(result.data, dict):
+            slimmed = self._slim_dict(result.data, limit)
+            if slimmed is not None:
+                return json.dumps(slimmed, ensure_ascii=False, default=str)
+
         head_len = int(limit * 0.4)
         tail_len = int(limit * 0.4)
         omitted = len(text) - head_len - tail_len
         return f"{text[:head_len]}\n... [Omitted {omitted} characters] ...\n{text[-tail_len:]}"
+
+    # 字段级精简的候选键：只截这些“长文本”字段，元数据原样保留。
+    _SLIM_KEYS = ("preview", "summary", "sql", "content", "text", "output")
+
+    @classmethod
+    def _slim_dict(cls, data: dict[str, Any], limit: int) -> dict[str, Any] | None:
+        """Shrink long string fields until the JSON fits ``limit`` (or give up)."""
+        slim = dict(data)
+        # 逐个候选键按比例缩减，保留头部关键信息。
+        for key in cls._SLIM_KEYS:
+            value = slim.get(key)
+            if not isinstance(value, str) or len(value) < 200:
+                continue
+            for cap in (2000, 1200, 800, 500, 300, 160):
+                if len(value) <= cap:
+                    break
+                keep = cap - 30
+                value = value[:keep] + f"\n... [trimmed {len(value) - keep} chars]"
+            slim[key] = value
+
+        text = json.dumps(slim, ensure_ascii=False, default=str)
+        if len(text) <= limit:
+            return slim
+
+        # 仍超限：继续压缩 preview/summary，并要求尽量落在 limit 内。
+        for cap in (600, 300, 150, 80):
+            for key in ("preview", "summary"):
+                value = slim.get(key)
+                if isinstance(value, str) and len(value) > cap:
+                    slim[key] = value[: cap - 15] + "…[trimmed]"
+            text = json.dumps(slim, ensure_ascii=False, default=str)
+            if len(text) <= limit:
+                return slim
+
+        # 最后裁减大列表字段（如 rows）：保留头部若干条并标注省略数量。
+        for key, value in list(slim.items()):
+            if isinstance(value, list) and len(value) > 3:
+                keep = 1
+                while keep < len(value):
+                    trimmed = value[:keep]
+                    slim[key] = trimmed
+                    text = json.dumps(slim, ensure_ascii=False, default=str)
+                    if len(text) <= limit:
+                        return slim
+                    keep = keep * 2 + 1
+                slim[key] = []
+                text = json.dumps(slim, ensure_ascii=False, default=str)
+                if len(text) <= limit:
+                    return slim
+        return None
 
     def _truncate_result(self, result: ToolResult) -> ToolResult:
         """Truncate long string results: keep head + tail, summarize middle."""

@@ -552,3 +552,122 @@ class TestDataApi:
             assert client.get(
                 "/api/data/relationships", params={"status": "bogus"}
             ).status_code == 400
+
+
+class TestConfirmAnswer:
+    """「确认正确」：把会话最近一次成功查询沉淀为可信解法。"""
+
+    @staticmethod
+    def _write_session(session_id: str, events: list[dict]) -> None:
+        directory = Path("sessions")
+        directory.mkdir(exist_ok=True)
+        (directory / f"{session_id}.jsonl").write_text(
+            "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _seed_run(web_settings, sql: str = "SELECT SUM(amount) AS total FROM orders") -> int:
+        catalog = DataCatalog(Path(web_settings.data.catalog_path))
+        catalog.ensure_source(
+            "shop", dialect="sqlite", url_masked="sqlite:///tmp/shop.db", read_only=True
+        )
+        return catalog.record_query_run("shop", sql, "ok", rows=1, latency_ms=5)
+
+    def test_confirm_promotes_latest_successful_run(self, web_settings):
+        run_id = self._seed_run(web_settings)
+        session_id = "web-confirm-0001"
+        self._write_session(
+            session_id,
+            [
+                {"type": "user_message", "content": "本月成交总额是多少？"},
+                {"type": "tool_use", "tool_name": "some_tool", "tool_use_id": "t1"},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "is_error": False,
+                    "content": json.dumps({"run_id": run_id, "row_count": 1}),
+                },
+                {"type": "final_response", "text": "总额 537 元"},
+            ],
+        )
+        app = server_app.create_app(web_settings)
+        with TestClient(app) as client:
+            _login(client)
+            response = client.post("/api/chat/confirm", json={"session_id": session_id})
+            assert response.status_code == 200
+            body = response.json()
+            assert body["ok"] is True
+            assert body["question"] == "本月成交总额是多少？"
+            assert body["sql"] == "SELECT SUM(amount) AS total FROM orders"
+            assert body["source"] == "shop"
+            assert body["id"] > 0
+            assert "recipe" in body["hint"]
+
+    def test_confirm_uses_explicit_run_and_saves_metric(self, web_settings):
+        run_id = self._seed_run(web_settings)
+        session_id = "web-confirm-0002"
+        self._write_session(session_id, [{"type": "user_message", "content": "其它问题"}])
+        app = server_app.create_app(web_settings)
+        with TestClient(app) as client:
+            _login(client)
+            response = client.post(
+                "/api/chat/confirm",
+                json={
+                    "session_id": session_id,
+                    "run_id": run_id,
+                    "question": "订单金额合计",
+                    "metric_name": "gmv",
+                    "expression": "SUM(orders.amount)",
+                    "display_name": "GMV",
+                },
+            )
+            assert response.status_code == 200
+            body = response.json()
+            assert body["question"] == "订单金额合计"
+            assert body["metric"]["name"] == "gmv"
+        metrics = SemanticStore(web_settings.data.semantic_dir).metrics_for("shop")
+        assert [metric.name for metric in metrics] == ["gmv"]
+
+    def test_confirm_without_any_run_is_conflict(self, web_settings):
+        session_id = "web-confirm-0003"
+        self._write_session(session_id, [{"type": "user_message", "content": "只是聊天"}])
+        app = server_app.create_app(web_settings)
+        with TestClient(app) as client:
+            _login(client)
+            response = client.post("/api/chat/confirm", json={"session_id": session_id})
+            assert response.status_code == 409
+            assert "可沉淀" in response.json()["detail"]
+
+    def test_confirm_rejects_failed_run(self, web_settings):
+        catalog = DataCatalog(Path(web_settings.data.catalog_path))
+        catalog.ensure_source(
+            "shop", dialect="sqlite", url_masked="sqlite:///tmp/shop.db", read_only=True
+        )
+        run_id = catalog.record_query_run("shop", "SELECT 1", "error", error="boom")
+        app = server_app.create_app(web_settings)
+        with TestClient(app) as client:
+            _login(client)
+            response = client.post(
+                "/api/chat/confirm",
+                json={"session_id": "web-confirm-0004", "run_id": run_id, "question": "x"},
+            )
+            assert response.status_code == 400
+            assert "status 'error'" in response.json()["detail"]
+
+    def test_last_query_run_tolerates_truncated_json(self, web_settings):
+        store = SessionStore(Path("sessions"), Path(".").resolve())
+        session_id = "web-confirm-0005"
+        self._write_session(
+            session_id,
+            [
+                {"type": "user_message", "content": "上一轮问题"},
+                {
+                    "type": "tool_result",
+                    "is_error": False,
+                    "content": '{"source": "shop", "run_id": 42, "preview": "<<<DATA ...',
+                },
+            ],
+        )
+        found = store.last_query_run(session_id)
+        assert found == {"run_id": 42, "question": "上一轮问题"}

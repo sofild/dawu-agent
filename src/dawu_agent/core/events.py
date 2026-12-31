@@ -42,15 +42,88 @@ class TurnStartEvent(AgentEvent):
 
 @dataclass
 class TurnEndEvent(AgentEvent):
-    """Turn end event."""
+    """Turn end event with latency/token breakdown (P0 observability)."""
 
     turn: int = 0
     duration: float = 0.0
+    llm_ms: int = 0
+    ttft_ms: int = 0
+    tool_ms: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
 
-    def __init__(self, turn: int = 0, duration: float = 0.0) -> None:
+    def __init__(
+        self,
+        turn: int = 0,
+        duration: float = 0.0,
+        llm_ms: int = 0,
+        ttft_ms: int = 0,
+        tool_ms: int = 0,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> None:
         super().__init__(type="turn_end")
         self.turn = turn
         self.duration = duration
+        self.llm_ms = llm_ms
+        self.ttft_ms = ttft_ms
+        self.tool_ms = tool_ms
+        self.prompt_tokens = prompt_tokens
+        self.cached_tokens = cached_tokens
+        self.output_tokens = output_tokens
+
+
+@dataclass
+class LLMCallEvent(AgentEvent):
+    """One completed LLM streaming call with latency and token accounting."""
+
+    turn: int = 0
+    duration_ms: int = 0
+    ttft_ms: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    finish_reason: str = ""
+    tool_calls: int = 0
+
+    def __init__(
+        self,
+        turn: int = 0,
+        duration_ms: int = 0,
+        ttft_ms: int = 0,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        finish_reason: str = "",
+        tool_calls: int = 0,
+    ) -> None:
+        super().__init__(type="llm_call")
+        self.turn = turn
+        self.duration_ms = duration_ms
+        self.ttft_ms = ttft_ms
+        self.prompt_tokens = prompt_tokens
+        self.cached_tokens = cached_tokens
+        self.output_tokens = output_tokens
+        self.reasoning_tokens = reasoning_tokens
+        self.finish_reason = finish_reason
+        self.tool_calls = tool_calls
+
+
+@dataclass
+class ProgressEvent(AgentEvent):
+    """Stage progress milestone for long-running sessions (P0-3)."""
+
+    detail: str = ""
+    tool_count: int = 0
+
+    def __init__(self, detail: str = "", tool_count: int = 0) -> None:
+        super().__init__(type="progress")
+        self.detail = detail
+        self.tool_count = tool_count
 
 
 @dataclass
@@ -133,12 +206,20 @@ class ToolResultEvent(AgentEvent):
     tool_use_id: str = ""
     content: str = ""
     is_error: bool = False
+    tool_ms: int = 0
 
-    def __init__(self, tool_use_id: str = "", content: str = "", is_error: bool = False) -> None:
+    def __init__(
+        self,
+        tool_use_id: str = "",
+        content: str = "",
+        is_error: bool = False,
+        tool_ms: int = 0,
+    ) -> None:
         super().__init__(type="tool_result")
         self.tool_use_id = tool_use_id
         self.content = content
         self.is_error = is_error
+        self.tool_ms = tool_ms
 
 
 @dataclass

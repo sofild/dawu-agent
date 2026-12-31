@@ -79,6 +79,9 @@ class AnalysisIntent:
     warnings: list[str] = field(default_factory=list)
     parse_method: str = "rules"  # rules | llm
     base_table: str = ""  # table the measure is computed on
+    # 实体映射解析结果（P4-1）：如 {"school_code": ..., "upload_domain": ...,
+    # "entity_name": "武汉大学"}
+    entities: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -136,6 +139,7 @@ class SourceContext:
         tables: dict[str, TableInfo],
         relationships: list[dict[str, Any]],
         candidates: list[dict[str, Any]] | None = None,
+        cross_source_links: list[dict[str, Any]] | None = None,
     ) -> None:
         self.source = source
         self.tables = tables
@@ -143,6 +147,9 @@ class SourceContext:
         # are kept so availability can ask the user to confirm them.
         self.relationships = relationships
         self.candidates = candidates or []
+        # Confirmed cross-source key pairs (either side of this source); only
+        # these are surfaced to the model as ready-made cross-database joins.
+        self.cross_source_links = cross_source_links or []
 
     @classmethod
     def load(cls, catalog: Any, source: str) -> SourceContext:
@@ -177,11 +184,16 @@ class SourceContext:
                 columns=refs,
             )
         relationships = catalog.list_relationships(source_name=source)
+        links: list[dict[str, Any]] = []
+        lister = getattr(catalog, "list_cross_source_links", None)
+        if callable(lister):
+            links = lister(source, status="confirmed")
         return cls(
             source,
             tables,
             [r for r in relationships if r["status"] == "confirmed"],
             [r for r in relationships if r["status"] == "candidate"],
+            links,
         )
 
     @property
@@ -359,23 +371,34 @@ def parse_intent(
     ambiguities = intent.ambiguities
     dims: list[ColumnRef] = []
 
-    # 1. Semantic-layer metrics (names, display names, aliases).
+    # 1. Semantic-layer metrics (names, display names, aliases), longest-match
+    #    first so "当年新增纸质图书" does not also pull in "纸质图书".
     reported_aliases: set[str] = set()
+    spans: list[tuple[int, int]] = []
+    matches: list[tuple[int, int, str, Any]] = []
     for metric in semantic.metrics_for(source):
-        matched = next(
-            (k for k in (metric.name, metric.display_name, *metric.aliases) if k and k.lower() in lowered),  # noqa: E501
-            None,
-        )
-        if matched is None:
+        best_key, best_pos = "", -1
+        for key in (metric.name, metric.display_name, *metric.aliases):
+            pos = lowered.find(key.lower()) if key else -1
+            if pos >= 0 and len(key) > len(best_key):
+                best_key, best_pos = key, pos
+        if best_key:
+            matches.append((len(best_key), best_pos, best_key, metric))
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    for _length, pos, matched, metric in matches:
+        end = pos + len(matched)
+        if any(pos < s_end and s_start < end for s_start, s_end in spans):
             continue
         unique, candidates = semantic.resolve(matched, source)
         if unique is None and len(candidates) > 1:
             if matched not in reported_aliases:
                 reported_aliases.add(matched)
+                spans.append((pos, end))
                 ambiguities.append(
                     f"指标 '{matched}' 有歧义: " + "/".join(c.name for c in candidates)
                 )
             continue
+        spans.append((pos, end))
         if unique is None:
             unique = metric
         intent.metrics.append(
@@ -551,6 +574,16 @@ def catalog_digest(ctx: SourceContext, semantic: SemanticStore, source: str) -> 
             f"- {rel['src_table']}({','.join(rel['src_columns'])}) -> "
             f"{rel['dst_table']}({','.join(rel['dst_columns'])})"
         )
+    if ctx.cross_source_links:
+        lines.append("# Confirmed cross-source links (use cross_source_query)")
+        for link in ctx.cross_source_links:
+            cols_a = ",".join(link.get("columns_a") or [])
+            cols_b = ",".join(link.get("columns_b") or [])
+            note = f" — {link['note']}" if link.get("note") else ""
+            lines.append(
+                f"- {link['source_a']}.{link['table_a']}({cols_a}) ↔ "
+                f"{link['source_b']}.{link['table_b']}({cols_b}){note}"
+            )
     return "\n".join(lines)
 
 

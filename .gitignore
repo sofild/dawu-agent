@@ -92,7 +92,9 @@ docker-volumes/
 *__pycache__*
 *.pyc
 
-# Local data catalog: runtime SQLite, surveyed data maps, and
-# runtime-added data sources (sources.json) that carry credentials.
-# Never commit anything under data_catalog/.
+memory
+reports/
+# Runtime-added data sources carry credentials; never commit them.
+data_catalog/sources.json
 data_catalog/
+docs/

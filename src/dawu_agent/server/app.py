@@ -79,6 +79,18 @@ class PermissionResponseRequest(BaseModel):
     always_allow: bool = False
 
 
+class ConfirmAnswerRequest(BaseModel):
+    """「确认正确」：把会话里最近一次成功查询沉淀为可信解法。"""
+
+    session_id: str
+    run_id: int | None = None
+    question: str = ""
+    notes: str = ""
+    metric_name: str = ""
+    expression: str = ""
+    display_name: str = ""
+
+
 class RelationshipUpdateRequest(BaseModel):
     status: str
 
@@ -160,6 +172,17 @@ def _event_to_dict(event: AgentEvent) -> dict[str, Any]:
         "action",
         "detail",
         "text",
+        "llm_ms",
+        "ttft_ms",
+        "tool_ms",
+        "prompt_tokens",
+        "cached_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "duration_ms",
+        "finish_reason",
+        "tool_calls",
+        "tool_count",
     ):
         if hasattr(event, attr):
             value = getattr(event, attr)
@@ -424,6 +447,52 @@ def create_app(settings: Settings) -> FastAPI:
             "tool_use_id": payload.tool_use_id,
             "always_allow": payload.always_allow,
         }
+
+    @app.post("/api/chat/confirm")
+    async def chat_confirm(
+        payload: ConfirmAnswerRequest,
+        user: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Promote the session's latest successful query to the verified library.
+
+        The ledger id comes from the caller or from the session log (any tool
+        result carrying ``run_id``), so no tool name is involved.  The write
+        goes through ``SaveVerifiedQueryTool`` — the same guardrails as when the
+        model asks for it: only successful runs, SQL copied from the ledger.
+        """
+        if not is_valid_session_id(payload.session_id):
+            raise HTTPException(status_code=400, detail="Invalid session id")
+        run_id = payload.run_id
+        question = payload.question.strip()
+        if run_id is None or not question:
+            latest = session_store.last_query_run(payload.session_id)
+            if latest is None:
+                raise HTTPException(status_code=409, detail="当前会话没有可沉淀的查询结果")
+            run_id = run_id or latest["run_id"]
+            question = question or latest["question"]
+        subsystem = _get_data_subsystem()
+        from dawu_agent.tools.builtin.db_tools import SaveVerifiedQueryTool
+
+        result = await SaveVerifiedQueryTool(subsystem).execute(
+            {
+                "question": question,
+                "run_id": run_id,
+                "notes": payload.notes or "web 端确认正确",
+                "metric_name": payload.metric_name,
+                "expression": payload.expression,
+                "display_name": payload.display_name,
+            }
+        )
+        if not result.success:
+            raise HTTPException(status_code=400, detail=result.error or "沉淀失败")
+        data = dict(result.data or {})
+        telemetry.logger.info(
+            "server.answer_confirmed",
+            session_id=payload.session_id,
+            run_id=run_id,
+            verified_query_id=data.get("id"),
+        )
+        return {"ok": True, **data}
 
     @app.post("/api/chat/clear")
     async def chat_clear(

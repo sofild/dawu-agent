@@ -619,6 +619,102 @@ class DataCatalog:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
+    def suggest_tables(
+        self, source_name: str, name: str, limit: int = 5
+    ) -> list[str]:
+        """Closest archived table names to a (usually mistyped) ``name``."""
+        import difflib
+
+        needle = (name or "").strip().lower()
+        if not needle:
+            return []
+        tables = self.list_tables(source_name)
+        names = [str(t["table_name"]) for t in tables]
+        scored: list[tuple[float, str]] = []
+        for candidate in names:
+            low = candidate.lower()
+            score = difflib.SequenceMatcher(None, needle, low).ratio()
+            if needle in low or low in needle:
+                score = max(score, 0.9)
+            scored.append((score, candidate))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        return [candidate for score, candidate in scored[:limit] if score >= 0.35]
+
+    def table_brief(
+        self,
+        source_name: str = "",
+        keyword: str = "",
+        max_tables: int = 40,
+        max_columns: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Compact per-table digest: name + comment + core columns.
+
+        Columns are ranked so PK/FK/semantic_role/time columns and columns whose
+        name or comment matches ``keyword`` come first; at most 6 are kept so a
+        whole source digest stays a few KB instead of dumping every column.
+        """
+        source_id = self.get_source_id(source_name) if source_name else None
+        if source_name and source_id is None:
+            return []
+        needle = keyword.strip().lower()
+        with self._connect() as conn:
+            params: list[Any] = []
+            where = ""
+            if source_id is not None:
+                where = " WHERE t.source_id = ?"
+                params.append(source_id)
+            if needle:
+                like = f"%{needle}%"
+                clause = (
+                    "t.table_name LIKE ? OR t.comment LIKE ? OR EXISTS ("
+                    "SELECT 1 FROM column_assets c2 WHERE c2.table_id = t.id AND "
+                    "(c2.name LIKE ? OR c2.comment LIKE ?))"
+                )
+                where = (where + " AND (" + clause + ")") if where else " WHERE (" + clause + ")"
+                params.extend([like, like, like, like])
+            tables = conn.execute(
+                "SELECT t.id, t.schema_name, t.table_name, t.comment, t.row_estimate "
+                f"FROM table_assets t{where} ORDER BY t.table_name LIMIT ?",
+                (*params, max(1, int(max_tables))),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for table in tables:
+                cols = conn.execute(
+                    "SELECT name, comment, semantic_role, primary_key, foreign_key "
+                    "FROM column_assets WHERE table_id = ? ORDER BY id",
+                    (int(table["id"]),),
+                ).fetchall()
+                ranked = sorted(
+                    cols,
+                    key=lambda c: (
+                        0
+                        if needle
+                        and (
+                            needle in str(c["name"]).lower()
+                            or needle in str(c["comment"] or "").lower()
+                        )
+                        else 1,
+                        0 if c["primary_key"] or c["foreign_key"] else 1,
+                        0 if c["semantic_role"] in ("dimension", "time_dimension") else 1,
+                        len(str(c["comment"] or "")) == 0,
+                    ),
+                )
+                core = []
+                for c in ranked[: max(0, int(max_columns))]:
+                    comment = str(c["comment"] or "")
+                    core.append(f"{c['name']} {comment}".strip() if comment else str(c["name"]))
+                out.append(
+                    {
+                        "schema": table["schema_name"] or "",
+                        "table": table["table_name"],
+                        "comment": table["comment"] or "",
+                        "columns": core,
+                        "column_count": len(cols),
+                        "row_estimate": table["row_estimate"],
+                    }
+                )
+            return out
+
     def graph_expand(self, source_name: str, schema: str, table: str) -> list[dict[str, Any]]:
         """One-hop expansion over relationships of one table."""
         rels = self.list_relationships(source_name=source_name)

@@ -21,7 +21,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dawu_agent.data.availability import check_availability
-from dawu_agent.data.intent import SourceContext, parse_intent, parse_intent_with_llm
+from dawu_agent.data.intent import (
+    FilterClause,
+    SourceContext,
+    parse_intent,
+    parse_intent_with_llm,
+)
 from dawu_agent.data.planner import (
     QueryPlan,
     build_llm_context,
@@ -114,6 +119,8 @@ class DataAnalyst:
         knowledge: Any,
         llm_client: Any = None,
         max_replans: int = 3,
+        entity_resolver: Any = None,
+        recipe_store: Any = None,
     ) -> None:
         self.catalog = catalog
         self.executor = executor
@@ -121,6 +128,8 @@ class DataAnalyst:
         self.knowledge = knowledge
         self.llm_client = llm_client
         self.max_replans = max_replans
+        self.entity_resolver = entity_resolver
+        self.recipe_store = recipe_store
 
     @classmethod
     def from_subsystem(cls, subsystem: Any, llm_client: Any = None) -> DataAnalyst:
@@ -130,6 +139,8 @@ class DataAnalyst:
             subsystem.semantic,
             subsystem.knowledge,
             llm_client=getattr(subsystem, "llm", None) or llm_client,
+            entity_resolver=getattr(subsystem, "entity_resolver", None),
+            recipe_store=getattr(subsystem, "recipe_store", None),
         )
 
     # ── Pipeline ───────────────────────────────────────────────────────
@@ -164,6 +175,7 @@ class DataAnalyst:
         intent = await self._parse(question, source, ctx)
         if output_format:
             intent.output_format = output_format
+        await self._resolve_entities(intent, ctx, result)
         result.intent = intent.to_dict()
 
         availability = check_availability(intent, ctx, self.semantic)
@@ -218,6 +230,64 @@ class DataAnalyst:
             return parse_intent(question, source, self.semantic, ctx)
         return await parse_intent_with_llm(question, source, self.llm_client, self.semantic, ctx)
 
+    async def _resolve_entities(self, intent, ctx: SourceContext, result: AnalysisResult) -> None:
+        """P4-1: attach dictionary codes for the entity named in the question.
+
+        Failures are non-fatal: without a resolution the normal planning path is
+        unchanged, it simply has to discover the mapping itself.
+        """
+        if self.entity_resolver is None:
+            return
+        try:
+            resolved = await self.entity_resolver.resolve(intent.question, source=intent.source)
+        except Exception as e:  # noqa: BLE001 - entity lookup must never break answering
+            result.notes.append(f"实体解析失败（忽略）: {type(e).__name__}: {e}")
+            return
+        if resolved is None:
+            return
+        values = {k: v for k, v in resolved.values.items() if v not in (None, "")}
+        intent.entities = dict(values)
+        result.notes.append(
+            "实体解析: "
+            + ", ".join(f"{k}={v}" for k, v in values.items())
+            + (f"（候选: {'/'.join(resolved.candidates)}）" if len(resolved.candidates) > 1 else "")
+        )
+        try:
+            universe = await self.entity_resolver.known_values(resolved.mapping)
+        except Exception:  # noqa: BLE001 - R1 guard is best-effort
+            universe = set()
+        if universe:
+            intent.entities["_universe"] = sorted(universe)
+        # 实体名过滤条件（字典表上的 school_name = '某某大学'）在拿到编码后是多余的，
+        # 反而会强制一次未必存在的 JOIN；用编码过滤取代它。
+        base = intent.base_table
+        kept: list[Any] = []
+        for clause in intent.filters:
+            table = clause.column.split(".", 1)[0] if clause.column else ""
+            if clause.value == resolved.name and table and table != base:
+                continue
+            kept.append(clause)
+        if len(kept) != len(intent.filters):
+            intent.filters = kept
+            result.notes.append(f"实体名过滤条件已合并为编码过滤: {resolved.name}")
+        # Same-named columns on the base table become 口径 filters automatically,
+        # so a resolved code actually constrains the query.
+        if not base or base not in ctx.tables:
+            return
+        columns = {c.name.lower(): c.name for c in ctx.tables[base].columns}
+        existing = {c.column for c in intent.filters}
+        for key, value in values.items():
+            if key == "entity_name":
+                continue
+            column = columns.get(key.lower())
+            ref = f"{base}.{column}" if column else ""
+            if not column or ref in existing:
+                continue
+            intent.filters.append(
+                FilterClause(term=key, column=ref, op="=", value=str(value), resolved=True)
+            )
+            existing.add(ref)
+
     def _plan(self, intent, ctx: SourceContext, sql: str | None) -> QueryPlan:
         if sql:
             plan = plan_query(intent, ctx, self.catalog)
@@ -228,7 +298,7 @@ class DataAnalyst:
             plan.assertions = [{"kind": "non_empty"}]
             plan.fallback = "report"
             return plan
-        return plan_query(intent, ctx, self.catalog)
+        return plan_query(intent, ctx, self.catalog, recipes=self.recipe_store)
 
     def _brief(self, plan: QueryPlan, ctx: SourceContext) -> str:
         similar = self.catalog.find_similar_queries(plan.question, plan.source)
@@ -261,6 +331,11 @@ class DataAnalyst:
             attempts += 1
             sql = current.sql
             if sql is None:
+                if self.llm_client is None:
+                    # 配方回退后可能落到需要模型写 SQL 的分支，此时如实报告。
+                    result.status = "needs_llm"
+                    result.llm_brief = self._brief(current, ctx)
+                    return result
                 generated, raw = await generate_sql_with_llm(
                     current, self.llm_client, self._brief(current, ctx)
                 )
@@ -274,6 +349,9 @@ class DataAnalyst:
                 attempt["error"] = outcome.error
                 last_error = outcome.error
                 result.attempts.append(attempt)
+                if current.origin == "recipe":
+                    current = self._fallback_from_recipe(current, ctx, result)
+                    continue
                 if self.llm_client is None or attempts > self.max_replans:
                     break
                 current = self._replan(current, outcome.error)
@@ -301,6 +379,9 @@ class DataAnalyst:
                     result.notes.append("结果为空：条件范围内没有数据")
                 return result
             result.attempts[-1]["assertions_failed"] = [a["kind"] for a in blocking]
+            if current.origin == "recipe":
+                current = self._fallback_from_recipe(current, ctx, result)
+                continue
             if self.llm_client is None or attempts > self.max_replans:
                 break
             current = self._replan(
@@ -310,6 +391,16 @@ class DataAnalyst:
         if last_error:
             result.notes.append(f"执行失败: {last_error}")
         return result
+
+    def _fallback_from_recipe(
+        self, plan: QueryPlan, ctx: SourceContext, result: AnalysisResult
+    ) -> QueryPlan:
+        """配方未通过校验 → 回退正常链路（不再用配方，避免来回打转）。"""
+        result.notes.append(f"配方 {plan.recipe_name} 未通过校验，已回退正常链路")
+        fallback = plan_query(plan.intent, ctx, self.catalog, recipes=None)
+        fallback.notes = [*plan.notes, "配方回退: 走规则/模型链路", *fallback.notes]
+        result.plan = fallback.to_dict()
+        return fallback
 
     def _replan(self, plan: QueryPlan, feedback: str) -> QueryPlan:
         # Join-derived assertions belong to the plan that chose those joins; a

@@ -410,9 +410,13 @@ class AutocompactStrategy(CompressionStrategy):
             "上下文压缩点（Autocompact）",
         )
 
-        result_messages = [recovery_message, *recent]
+        # 保留 system 提示词：Autocompact 曾把历史中的 system 消息一并丢弃，
+        # 导致压缩后模型失去安全/行为约束；这里把原 system 消息置回摘要之前。
+        system_msgs = [m for m in messages if m.role == "system"]
+        recent_non_system = [m for m in recent if m.role != "system"]
+        result_messages = [*system_msgs, recovery_message, *recent_non_system]
         historical_tokens = self.token_counter(historical)
-        summary_tokens = self.token_counter([recovery_message])
+        summary_tokens = self.token_counter([*system_msgs, recovery_message])
         freed = historical_tokens - summary_tokens
 
         return CompressionResult(

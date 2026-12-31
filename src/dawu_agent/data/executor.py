@@ -100,7 +100,7 @@ class ReadOnlyExecutor:
         guard = SQLGuard(default_limit=limit + 1, table_resolver=self._resolver_for(source))
         verdict = guard.validate(sql, dialect=dialect)
         if not verdict.ok:
-            result.error = "; ".join(verdict.errors)
+            result.error = self._annotate_error(source, "; ".join(verdict.errors))
             return self._finish(result, status="rejected")
         denied = self._denied_table(source, verdict.tables)
         if denied:
@@ -144,6 +144,46 @@ class ReadOnlyExecutor:
         return self._finish(result, status="ok")
 
     # ── Helpers ────────────────────────────────────────────────────────
+
+    def _annotate_error(self, source: str, error: str) -> str:
+        """Append closest archived table names to a "table not found" error (P1-4).
+
+        Lets the model self-correct a mistyped/guessed table name in one retry
+        instead of scanning the schema with SQL.
+        """
+        if self.catalog is None or "not found" not in error:
+            return error
+        import re
+
+        hints: list[str] = []
+        for match in re.finditer(r"table '([^']+)' not found", error):
+            raw = match.group(1)
+            name = raw.split(".")[-1]
+            schemas = [raw.split(".")[0]] if "." in raw else [""]
+            for schema in schemas:
+                candidates = self._suggest_tables(source, name, schema)
+                if candidates:
+                    hints.append(f"'{raw}' → 可能想写: {', '.join(candidates)}")
+                    break
+        if not hints:
+            return error
+        return error + " | " + "; ".join(hints)
+
+    def _suggest_tables(self, source: str, name: str, schema: str = "") -> list[str]:
+        if self.catalog is None:
+            return []
+        try:
+            candidates = self.catalog.suggest_tables(source, name, limit=5)
+            if not schema or not candidates:
+                return candidates
+            by_name = {
+                str(t["table_name"]): (t["schema_name"] or "")
+                for t in self.catalog.list_tables(source)
+            }
+            filtered = [c for c in candidates if by_name.get(c, "").lower() == schema.lower()]
+            return filtered or candidates
+        except Exception:  # noqa: BLE001 - suggestions are best-effort
+            return []
 
     def _denied_table(self, source: str, tables: list[tuple[str, str]]) -> str | None:
         if self.table_policy is None:

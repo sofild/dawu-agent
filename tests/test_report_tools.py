@@ -94,6 +94,63 @@ class TestHtmlReport:
         assert "<script>bad()</script>" not in html
         assert "&lt;script&gt;" in html
 
+    async def test_text_section_renders_markdown(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        tool = ReportGenerateTool()
+        content = (
+            "## 小结\n"
+            "结论 **重点结论** 含 `code` 和 [链接](https://example.com)。\n\n"
+            "1. 第一项 **加粗**\n"
+            "2. 第二项 ~~删除线~~\n\n"
+            "> 引用 *斜体* 内容\n\n"
+            "| 指标 | 值 |\n|---|---:|\n| **A** | 1 |\n\n"
+            "```sql\nSELECT 1\n```\n"
+        )
+        result = await tool.execute(
+            {
+                "title": "T",
+                "sections": [{"heading": "要点", "type": "text", "content": content}],
+                "format": "html",
+                "output_path": "md.html",
+            }
+        )
+        assert result.error is None
+        html = (tmp_path / "reports" / "md.html").read_text(encoding="utf-8")
+        assert "**" not in html
+        assert "<strong>重点结论</strong>" in html
+        assert '<code class="inline-code">code</code>' in html
+        assert 'href="https://example.com"' in html
+        assert "<h4>小结</h4>" in html
+        assert "<ol>" in html and "<li>第一项 <strong>加粗</strong></li>" in html
+        assert "<del>删除线</del>" in html
+        assert "<blockquote>" in html and "<em>斜体</em>" in html
+        assert '<th style="text-align:left">指标</th>' in html
+        assert '<th style="text-align:right">值</th>' in html
+        assert '<div class="code-block">' in html and "SELECT 1" in html
+
+    async def test_markdown_rejects_unsafe_links_and_html(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        tool = ReportGenerateTool()
+        result = await tool.execute(
+            {
+                "title": "T",
+                "sections": [
+                    {
+                        "heading": "x",
+                        "type": "text",
+                        "content": "[点我](javascript:alert(1)) **<script>x</script>**",
+                    }
+                ],
+                "format": "html",
+                "output_path": "safe.html",
+            }
+        )
+        assert result.error is None
+        html = (tmp_path / "reports" / "safe.html").read_text(encoding="utf-8")
+        assert "javascript:" not in html
+        assert "<script>x</script>" not in html
+        assert "&lt;script&gt;x&lt;/script&gt;" in html
+
     async def test_lineage_only_report_still_renders(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         tool = ReportGenerateTool()
@@ -108,6 +165,70 @@ class TestHtmlReport:
         assert result.error is None
         html = (tmp_path / "reports" / "prov.html").read_text(encoding="utf-8")
         assert "数据溯源" in html and "DATA_D68__TSG" in html
+
+
+class TestCompactChartData:
+    """P3-1: report_generate accepts compact chart data assembled server-side."""
+
+    async def test_compact_chart_builds_option_and_fallback_table(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        tool = ReportGenerateTool()
+        section = {
+            "heading": "生均对比",
+            "type": "chart",
+            "data": {
+                "title": "生均指标对比",
+                "categories": ["纸质图书", "电子图书"],
+                "series": [
+                    {"name": "武汉大学", "values": [121.3, 53.9]},
+                    {"name": "样本均值", "values": [114.3, 110.2]},
+                ],
+                "y_axis_name": "册/人",
+            },
+        }
+        result = await tool.execute(
+            {
+                "title": "高校报告",
+                "sections": [section],
+                "format": "html",
+                "output_path": "reports/compact.html",
+            }
+        )
+        assert result.error is None
+        html = (tmp_path / "reports" / "compact.html").read_text(encoding="utf-8")
+        assert "data-chart-option" in html
+        assert "&quot;categories&quot;" not in html  # raw compact payload not emitted
+        assert "&quot;series&quot;" in html
+        # Two series with server-filled colors/labels and a fallback data table.
+        assert html.count("&quot;name&quot;: &quot;武汉大学&quot;") == 1
+        assert '&quot;type&quot;: &quot;bar&quot;' in html
+        assert "查看图表数据" in html and "121.3" in html
+
+    async def test_compact_chart_in_markdown_report(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        tool = ReportGenerateTool()
+        result = await tool.execute(
+            {
+                "title": "溯源",
+                "sections": [
+                    {
+                        "heading": "资源结构",
+                        "type": "chart",
+                        "data": {
+                            "categories": ["图书"],
+                            "series": [{"name": "册数", "values": [689]}],
+                            "type": "bar",
+                        },
+                    }
+                ],
+                "format": "markdown",
+                "output_path": "compact.md",
+            }
+        )
+        assert result.error is None
+        md = (tmp_path / "reports" / "compact.md").read_text(encoding="utf-8")
+        assert "```echarts" in md and '"categories"' not in md.split("```echarts")[1]
+        assert "689" in md
 
 
 class TestMarkdownReport:

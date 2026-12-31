@@ -15,7 +15,10 @@ class UnifiedTokenCounter(ITokenCounter):
 
     def __init__(self) -> None:
         self._encoders: dict[str, Any] = {}
-        self._fallback_ratio = 4.0  # chars per token fallback
+        self._fallback_ratio = 4.0  # chars per token fallback (ASCII)
+        # CJK 字符大致 1 token/字；按 4 字符/token 估会低估中文上下文约 4 倍，
+        # 导致压缩阈值迟迟不触发（P2-3 校准）。
+        self._cjk_token_per_char = 1.0
 
     def _get_encoder(self, model: str) -> Any:
         """Lazy-load encoder for the given model."""
@@ -46,13 +49,27 @@ class UnifiedTokenCounter(ITokenCounter):
         self._encoders[model] = encoder
         return encoder
 
+    def _estimate(self, text: str) -> int:
+        """Heuristic estimate: CJK chars ≈ 1 token, ASCII ≈ 4 chars/token."""
+        cjk = 0
+        for ch in text:
+            code = ord(ch)
+            if (
+                0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+                or 0x3000 <= code <= 0x303F  # CJK Punctuation
+                or 0xFF00 <= code <= 0xFFEF  # Fullwidth forms
+                or 0x3400 <= code <= 0x4DBF  # CJK Extension A
+            ):
+                cjk += 1
+        other = len(text) - cjk
+        return max(1, int(cjk * self._cjk_token_per_char + other / self._fallback_ratio))
+
     def count(self, text: str, model: str) -> int:
         """Count tokens in text for given model."""
         encoder = self._get_encoder(model)
 
         if encoder is None:
-            # Fallback: character count / 4 (rough estimate)
-            return max(1, int(len(text) / self._fallback_ratio))
+            return self._estimate(text)
 
         # OpenAI tiktoken
         if hasattr(encoder, "encode"):
@@ -62,7 +79,7 @@ class UnifiedTokenCounter(ITokenCounter):
         if hasattr(encoder, "count_tokens"):
             return encoder.count_tokens(text)
 
-        return max(1, int(len(text) / self._fallback_ratio))
+        return self._estimate(text)
 
     def count_messages(self, messages: list[Message], model: str) -> int:
         """Count tokens for message list including overhead."""

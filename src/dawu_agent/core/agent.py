@@ -50,7 +50,9 @@ from dawu_agent.core.events import (
     CompactionEvent,
     ErrorEvent,
     FinalResponseEvent,
+    LLMCallEvent,
     PermissionRequestEvent,
+    ProgressEvent,
     StateChangeEvent,
     ToolResultEvent,
     ToolUseEvent,
@@ -64,6 +66,7 @@ from dawu_agent.core.verifier import DefaultVerifierCheck, Verifier
 from dawu_agent.data.access import TablePolicy
 from dawu_agent.llm.base import ILLMClient, Message, ToolCall
 from dawu_agent.llm.factory import LLMClientFactory
+from dawu_agent.llm.router import ModelRouter
 from dawu_agent.multi.coordinator import Coordinator
 from dawu_agent.multi.sub_agent import SubAgent, SubAgentConfig
 from dawu_agent.observability.telemetry import TelemetryManager
@@ -76,7 +79,7 @@ from dawu_agent.security.permissions import (
     PermissionMode,
 )
 from dawu_agent.security.sandbox import SandboxManager
-from dawu_agent.tools.base import ToolResult
+from dawu_agent.tools.base import ConcurrencyMode, ToolResult
 from dawu_agent.tools.builtin.code_execute_tool import PythonExecuteTool
 from dawu_agent.tools.builtin.data_tools import (
     DataQueryTool,
@@ -121,7 +124,12 @@ class Agent:
         self._session_log: SessionEventLog | None = None
         self._llm_client: ILLMClient | None = None
         self._primary_llm_client: ILLMClient | None = None
-        self._tool_registry = ToolRegistry(max_concurrent=settings.tools.max_concurrent_tools)
+        # P2-4 场景路由：仅当对应 profile 配置了可用 api_key 时才会切换模型。
+        self._model_router: ModelRouter | None = None
+        self._tool_registry = ToolRegistry(
+            max_concurrent=settings.tools.max_concurrent_tools,
+            max_result_chars=settings.tools.max_result_chars,
+        )
         # Connected MCP adapters, kept so shutdown() can close their processes
         self._mcp_adapters: list[MCPAdapter] = []
         # Context management
@@ -162,6 +170,10 @@ class Agent:
         # "Task was destroyed but it is pending!" warnings.
         self._dspy_pending_tasks: set[asyncio.Task] = set()
         self._initialized = False
+        # P0 observability: per-turn latency/token accumulation & progress counters.
+        self._turn_metrics: dict[str, Any] = {}
+        self._session_tool_calls = 0
+        self._progress_every = 10
 
     # ── Permission interplay (host ↔ agent) ─────────────────────────────
 
@@ -260,6 +272,10 @@ class Agent:
 
         self._llm_client = LLMClientFactory.create(self.settings.llm)
         self._primary_llm_client = self._llm_client
+        self._model_router = ModelRouter(
+            self.settings.llm,
+            scenario_map=self.settings.agent.scenario_models,
+        )
 
         self._session_log = SessionEventLog(session_id=session_id)
 
@@ -375,7 +391,9 @@ class Agent:
             ListSourcesTool,
             LookupMetricTool,
             ProfileColumnTool,
+            RunQueryRecipeTool,
             RunReadOnlySQLTool,
+            SaveQueryRecipeTool,
             SaveVerifiedQueryTool,
             SearchCatalogTool,
             SearchKnowledgeTool,
@@ -405,6 +423,8 @@ class Agent:
             RunReadOnlySQLTool(self._data_subsystem),
             SaveVerifiedQueryTool(self._data_subsystem),
             CrossSourceQueryTool(self._data_subsystem),
+            SaveQueryRecipeTool(self._data_subsystem),
+            RunQueryRecipeTool(self._data_subsystem),
         ]
         for tool in data_tools:
             self._tool_registry.register(tool)
@@ -436,6 +456,12 @@ class Agent:
         )
         self._tool_registry.register_triggers(
             "save_verified_query", ["保存查询", "记下这个SQL", "verified query", "固化查询"]
+        )
+        self._tool_registry.register_triggers(
+            "save_query_recipe", ["保存配方", "固化解法", "存为配方", "recipe"]
+        )
+        self._tool_registry.register_triggers(
+            "run_query_recipe", ["配方", "复跑", "按上次方法", "recipe"]
         )
         data_qa_triggers = ["分析", "多少", "统计", "总额", "平均", "排名", "趋势", "占比"]
         self._tool_registry.register_triggers(
@@ -610,7 +636,12 @@ class Agent:
                     Message(role="user", content=user_input),
                 ]
 
-            max_tokens = self.settings.agent.max_tokens_per_session
+            # 压缩阈值使用上下文有效预算（context_token_budget），未配置时
+            # 回落到 max_tokens_per_session（兼容旧配置）。
+            max_tokens = (
+                self.settings.agent.context_token_budget
+                or self.settings.agent.max_tokens_per_session
+            )
 
             # NEVER-EXITING MAIN LOOP
             while True:
@@ -654,6 +685,14 @@ class Agent:
 
                 self._state.turn_number += 1
                 turn_start = time.monotonic()
+                self._turn_metrics = {
+                    "llm_ms": 0,
+                    "ttft_ms": 0,
+                    "tool_ms": 0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "output_tokens": 0,
+                }
                 turn_start_event = TurnStartEvent(turn=self._state.turn_number)
                 self._session_log.append(turn_start_event)
                 yield turn_start_event
@@ -662,6 +701,32 @@ class Agent:
                     # -----------------------------------------------------------
                     # CONTINUE SITE 1: Proactive compaction
                     # -----------------------------------------------------------
+                    # P2-1: stale (non-recent) oversized tool results collapse to
+                    # one-line digests before the full pipeline runs. Pure
+                    # function over messages; keeps tool_call_id pairing intact.
+                    before_digest = self._llm_client.count_tokens(self._state.messages)
+                    digested = context_ops.digest_stale_tool_results(
+                        self._state.messages,
+                        keep_recent=self.settings.agent.stale_tool_keep_recent,
+                        min_chars=self.settings.agent.stale_tool_min_chars,
+                    )
+                    if digested is not self._state.messages:
+                        self._state.messages = digested
+                        after_digest = self._llm_client.count_tokens(self._state.messages)
+                        yield CompactionEvent(
+                            detail=(
+                                f"Stale tool results digested: "
+                                f"{before_digest} → {after_digest} tokens"
+                            )
+                        )
+                        if self._audit_logger:
+                            self._audit_logger.log_compression(
+                                level=0,
+                                input_tokens=before_digest,
+                                output_tokens=after_digest,
+                                duration_ms=0,
+                            )
+
                     token_count = self._llm_client.count_tokens(self._state.messages)
                     if self._compression_pipeline and (
                         self._compression_pipeline.should_compress(
@@ -702,11 +767,22 @@ class Agent:
                     accumulated_text: list[str] = []
                     tool_calls_buffer: list[ToolCall] = []
                     last_finish_reason: str | None = None
+                    # P0-1: time the streaming call (TTFT + total) and collect usage.
+                    llm_started = time.perf_counter()
+                    first_chunk_at: float | None = None
+                    stream_usage: dict[str, int] = {}
 
-                    async for chunk in self._llm_client.chat_stream(
+                    # P2-4 场景路由：工具调用后的“观察→下一步”轮走 fast profile；
+                    # 仅在对应 profile 配置了 api_key 时生效，否则沿用原客户端。
+                    llm_for_call = self._client_for_turn()
+                    async for chunk in llm_for_call.chat_stream(
                         messages=self._state.messages,
                         tools=tools if tools else None,
                     ):
+                        if first_chunk_at is None and (chunk.content or chunk.tool_call):
+                            first_chunk_at = time.perf_counter()
+                        if chunk.usage:
+                            stream_usage.update(chunk.usage)
                         if chunk.content:
                             accumulated_text.append(chunk.content)
                             text_event = AssistantTextEvent(content=chunk.content)
@@ -729,6 +805,36 @@ class Agent:
                                     content=final_text_chunk, is_final=True
                                 )
                                 self._session_log.append(final_event)
+
+                    llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
+                    ttft_ms = (
+                        int((first_chunk_at - llm_started) * 1000)
+                        if first_chunk_at is not None
+                        else llm_elapsed_ms
+                    )
+                    output_tokens = int(stream_usage.get("completion_tokens", 0) or 0)
+                    prompt_tokens_actual = int(stream_usage.get("prompt_tokens", 0) or 0)
+                    cached_tokens = int(stream_usage.get("cached_tokens", 0) or 0)
+                    reasoning_tokens = int(stream_usage.get("reasoning_tokens", 0) or 0)
+                    self._record_turn_llm_metrics(
+                        llm_ms=llm_elapsed_ms,
+                        ttft_ms=ttft_ms,
+                        prompt_tokens=prompt_tokens_actual or token_count,
+                        cached_tokens=cached_tokens,
+                        output_tokens=output_tokens,
+                    )
+                    llm_call_event = LLMCallEvent(
+                        turn=self._state.turn_number,
+                        duration_ms=llm_elapsed_ms,
+                        ttft_ms=ttft_ms,
+                        prompt_tokens=prompt_tokens_actual or token_count,
+                        cached_tokens=cached_tokens,
+                        output_tokens=output_tokens,
+                        reasoning_tokens=reasoning_tokens,
+                        finish_reason=last_finish_reason or "",
+                        tool_calls=len(tool_calls_buffer),
+                    )
+                    self._session_log.append(llm_call_event)
 
                     final_text = "".join(accumulated_text)
                     self._record_llm_spend(token_count, final_text, tool_calls_buffer)
@@ -850,27 +956,78 @@ class Agent:
                         ]
 
                         turn_failed = turn_denied = 0
-                        for tc in tool_calls_buffer:
-                            denied = False
-                            decision = self._check_tool_permission(tc)
+                        decisions = [
+                            self._check_tool_permission(tc) for tc in tool_calls_buffer
+                        ]
+                        results_by_idx: list[tuple[ToolResult, bool] | None] = [
+                            None
+                        ] * len(tool_calls_buffer)
+                        tool_ms_by_idx: list[int] = [0] * len(tool_calls_buffer)
+
+                        parallel_batch: list[int] = []
+                        for idx, tc in enumerate(tool_calls_buffer):
+                            decision = decisions[idx]
+                            tool = self._tool_registry.get(tc.name)
+                            parallel_ok = (
+                                decision.action == Action.ALLOW
+                                and tool is not None
+                                and tool.concurrency_mode == ConcurrencyMode.READ_ONLY
+                            )
+                            if parallel_ok:
+                                parallel_batch.append(idx)
+                                continue
+                            if parallel_batch:
+                                await self._run_parallel_tools(
+                                    parallel_batch,
+                                    tool_calls_buffer,
+                                    user_input,
+                                    results_by_idx,
+                                    tool_ms_by_idx,
+                                )
+                                parallel_batch = []
                             if decision.action == Action.DENY:
-                                denied = True
-                                result = ToolResult.error(f"Permission denied: {decision.reason}")
+                                results_by_idx[idx] = (
+                                    ToolResult.error(
+                                        f"Permission denied: {decision.reason}"
+                                    ),
+                                    True,
+                                )
                             elif decision.action == Action.ASK:
                                 # ASK is a real gate: emit the request, then wait
-                                # for the host to answer (deny on timeout).
+                                # for the host to answer (deny on timeout). ASK
+                                # calls always run serially, in original order.
                                 request = self._open_permission_request(tc, decision.reason)
                                 self._session_log.append(request)
                                 yield request
                                 denial = await self._await_permission(request)
-                                denied = denial is not None
-                                result = await self._run_approved_tool(
-                                    tc, user_input, denial
-                                )
+                                started_call = time.perf_counter()
+                                res = await self._run_approved_tool(tc, user_input, denial)
+                                elapsed_ms = int((time.perf_counter() - started_call) * 1000)
+                                tool_ms_by_idx[idx] = elapsed_ms
+                                results_by_idx[idx] = (res, denial is not None)
                             else:
-                                result = await self._run_approved_tool(
-                                    tc, user_input, None
-                                )
+                                started_call = time.perf_counter()
+                                res = await self._run_approved_tool(tc, user_input, None)
+                                el_ms = int((time.perf_counter() - started_call) * 1000)
+                                self._record_turn_tool_ms(el_ms)
+                                tool_ms_by_idx[idx] = el_ms
+                                results_by_idx[idx] = (res, False)
+                        if parallel_batch:
+                            await self._run_parallel_tools(
+                                parallel_batch,
+                                tool_calls_buffer,
+                                user_input,
+                                results_by_idx,
+                                tool_ms_by_idx,
+                            )
+
+                        # Emit events and write tool messages in the ORIGINAL
+                        # tool_calls order (strict OpenAI-protocol pairing).
+                        for idx, tc in enumerate(tool_calls_buffer):
+                            entry = results_by_idx[idx]
+                            result, denied = entry if entry is not None else (
+                                ToolResult.error("Tool call did not produce a result"), False
+                            )
                             if not result.success:
                                 turn_failed += 1
                                 turn_denied += int(denied)
@@ -880,6 +1037,7 @@ class Agent:
                                 tool_use_id=tc.id,
                                 content=content,
                                 is_error=not result.success,
+                                tool_ms=tool_ms_by_idx[idx],
                             )
                             self._session_log.append(result_event)
                             yield result_event
@@ -888,6 +1046,23 @@ class Agent:
                                 *self._state.messages,
                                 Message(role="tool", content=content, tool_call_id=tc.id),
                             ]
+
+                        # P0-3: stage progress milestone every N tool calls.
+                        prev_calls = self._session_tool_calls
+                        self._session_tool_calls += len(tool_calls_buffer)
+                        if (
+                            self._progress_every > 0
+                            and self._session_tool_calls // self._progress_every
+                            > prev_calls // self._progress_every
+                        ):
+                            progress_event = ProgressEvent(
+                                detail=(
+                                    f"已执行 {self._session_tool_calls} 次工具调用，继续分析中…"
+                                ),
+                                tool_count=self._session_tool_calls,
+                            )
+                            self._session_log.append(progress_event)
+                            yield progress_event
 
                         self._state.consecutive_errors = 0
                         self._recover_primary_client()
@@ -1108,6 +1283,30 @@ class Agent:
         if self._llm_client is not self._primary_llm_client:
             self._llm_client = self._primary_llm_client
 
+    def _client_for_turn(self) -> ILLMClient:
+        """Pick the LLM client for the current turn (P2-4 scenario routing).
+
+        After a tool result, the next turn is "read the observation and decide
+        the next step" — the cheapest, most latency-sensitive turn. Route it to
+        the ``fast`` scenario when that profile is actually configured (has an
+        api_key); otherwise keep the current client unchanged. Never route
+        away from a budget downgrade or a failure fallback — those choices are
+        made by the budget/error paths.
+        """
+        if (
+            self._model_router is None
+            or self._budget_downgraded
+            or self._llm_client is not self._primary_llm_client
+        ):
+            return self._llm_client
+        last_is_tool = bool(self._state.messages) and self._state.messages[-1].role == "tool"
+        if not last_is_tool:
+            return self._llm_client
+        fast = self._model_router.get_client_for_scenario("fast")
+        if fast is None or fast is self._llm_client:
+            return self._llm_client
+        return fast
+
     # ── Error recovery (ErrorKind based) ────────────────────────────────
 
     async def _recover_from_error(
@@ -1248,11 +1447,28 @@ class Agent:
             "registered data tools (list_sources / db_connect / survey_datasource / "
             "run_readonly_sql / data_plan_and_execute / cross_source_query); never connect "
             "to a database from python_execute (pymysql, sqlalchemy, sqlite3, duckdb, etc.). "
+            "Data query workflow (follow this order to keep turns low): "
+            "(1) list_sources(keyword=...) returns a compact catalog digest (tables + comments "
+            "+ core columns) — use it and search_catalog/describe_table to pick target tables; "
+            "do NOT run SELECT ... FROM information_schema or sqlite_master to discover tables. "
+            "(2) Write as few SQL statements as possible: merge multiple metrics over the same "
+            "table set into ONE query using CTEs (WITH ... SELECT ...) or conditional "
+            "aggregation (SUM(CASE WHEN ... END)); when you do need independent queries that "
+            "share no dependency, issue them in the SAME tool-call turn (parallel read-only "
+            "tools) instead of one per turn. "
+            "(3) If a query fails with 'table ... not found', the error lists the closest "
+            "archived table names — fix the name from that hint instead of exploring. "
+            "(4) For cross-source joins, prefer data_plan_and_execute / cross_source_query "
+            "with confirmed relationships instead of hand-writing cross-database SQL; check "
+            "search_knowledge for entity-mapping / code-mapping notes before guessing keys. "
             "Deliverable rule: when the user asks for a report/analysis deliverable, make the "
             "final chat answer a user-facing Markdown summary (key points + KPI table + "
             "echarts fenced charts from real values) AND produce a self-contained HTML report "
             "with report_generate(format=\"html\") under reports/; keep SQL/table lineage in a "
-            "collapsed provenance section at the end of the report instead of leading with it."
+            "collapsed provenance section at the end of the report instead of leading with it. "
+            "To keep the report turn fast, emit numbers in kpi/table sections and pass chart "
+            "sections as compact data={categories, series:[{name, values}]} (the server styles "
+            "the chart); keep text sections to a few conclusion bullets."
         )
         # When a skill's triggers match, put the skill-priority constraint at
         # the very top of the system prompt (pairs with the registry's hard
@@ -1289,12 +1505,79 @@ class Agent:
         except Exception as dspy_err:
             self.telemetry.logger.warning("dspy.observe_skipped", error=str(dspy_err))
 
+    def _record_turn_llm_metrics(
+        self,
+        *,
+        llm_ms: int,
+        ttft_ms: int,
+        prompt_tokens: int,
+        cached_tokens: int,
+        output_tokens: int,
+    ) -> None:
+        """Accumulate one LLM call's latency/token numbers into the current turn."""
+        metrics = self._turn_metrics
+        if not metrics:
+            return
+        metrics["llm_ms"] = int(metrics.get("llm_ms", 0)) + int(llm_ms)
+        metrics["ttft_ms"] = int(metrics.get("ttft_ms", 0)) + int(ttft_ms)
+        metrics["prompt_tokens"] = int(metrics.get("prompt_tokens", 0)) + int(prompt_tokens)
+        metrics["cached_tokens"] = int(metrics.get("cached_tokens", 0)) + int(cached_tokens)
+        metrics["output_tokens"] = int(metrics.get("output_tokens", 0)) + int(output_tokens)
+
+    async def _run_parallel_tools(
+        self,
+        indices: list[int],
+        tool_calls: list[ToolCall],
+        user_input: str,
+        results_by_idx: list[tuple[ToolResult, bool] | None],
+        tool_ms_by_idx: list[int],
+    ) -> None:
+        """Run ALLOW + READ_ONLY tool calls concurrently, preserving per-call timings."""
+        async def _timed(member: ToolCall) -> tuple[ToolResult, int]:
+            started = time.perf_counter()
+            res = await self._run_approved_tool(member, user_input, None)
+            return res, int((time.perf_counter() - started) * 1000)
+
+        started_batch = time.perf_counter()
+        coros = [_timed(tool_calls[i]) for i in indices]
+        gathered = await asyncio.gather(*coros, return_exceptions=True)
+        self._record_turn_tool_ms(int((time.perf_counter() - started_batch) * 1000))
+        for i, item in zip(indices, gathered, strict=False):
+            if isinstance(item, Exception):
+                results_by_idx[i] = (
+                    ToolResult.error(f"Tool execution failed: {item}"),
+                    False,
+                )
+                continue
+            res, elapsed_ms = item
+            results_by_idx[i] = (res, False)
+            tool_ms_by_idx[i] = elapsed_ms
+
+    def _record_turn_tool_ms(self, elapsed_ms: int) -> None:
+        """Accumulate tool execution wall time into the current turn."""
+        if not self._turn_metrics:
+            return
+        self._turn_metrics["tool_ms"] = (
+            int(self._turn_metrics.get("tool_ms", 0)) + int(elapsed_ms)
+        )
+
     def _emit_turn_end(self, turn_start: float) -> None:
-        """Emit turn end event and reset turn-level flags."""
+        """Emit turn end event (with latency/token breakdown) and reset flags."""
         elapsed = time.monotonic() - turn_start
-        event = TurnEndEvent(turn=self._state.turn_number, duration=elapsed)
+        m = self._turn_metrics or {}
+        event = TurnEndEvent(
+            turn=self._state.turn_number,
+            duration=elapsed,
+            llm_ms=int(m.get("llm_ms", 0)),
+            ttft_ms=int(m.get("ttft_ms", 0)),
+            tool_ms=int(m.get("tool_ms", 0)),
+            prompt_tokens=int(m.get("prompt_tokens", 0)),
+            cached_tokens=int(m.get("cached_tokens", 0)),
+            output_tokens=int(m.get("output_tokens", 0)),
+        )
         if self._session_log:
             self._session_log.append(event)
+        self._turn_metrics = {}
 
     def _reactive_compact(self, messages: list[Message]) -> list[Message]:
         """Reactive compaction: remove oldest non-system messages."""

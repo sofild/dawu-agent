@@ -15,8 +15,10 @@ from dawu_agent.context.embeddings import provider_from_settings
 from dawu_agent.data.budget import DataBudget
 from dawu_agent.data.catalog import DataCatalog
 from dawu_agent.data.connections import ConnectionManager
+from dawu_agent.data.entities import EntityResolver
 from dawu_agent.data.executor import ReadOnlyExecutor
 from dawu_agent.data.knowledge import KnowledgeBase
+from dawu_agent.data.recipes import RecipeStore
 from dawu_agent.data.semantic_store import SemanticStore
 
 if TYPE_CHECKING:
@@ -42,6 +44,10 @@ class DataSubsystem:
     # Optional LLM client for intent parsing / SQL generation inside the analyst
     # (链路 B); set by the agent after construction so tools share one client.
     llm: Any = None
+    # 实体映射解析器（P4-1）：把问句里的实体名解析为业务编码。
+    entity_resolver: Any = None
+    # 参数化 SQL 配方仓库（P4-3）：经验复用的存档。
+    recipe_store: Any = None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> DataSubsystem:
@@ -68,6 +74,12 @@ class DataSubsystem:
         # YAML is the source of truth for metric semantics; mirror it into the
         # catalog so search/lookup tools see the same definitions every start.
         semantic.sync_to_catalog(catalog)
+        base_dir = Path(data_config.catalog_path).parent
+        entities_dir = Path(
+            getattr(data_config, "entities_dir", "")
+            or (Path(data_config.semantic_dir) / "entities")
+        )
+        recipes_dir = Path(getattr(data_config, "recipes_dir", "") or (base_dir / "recipes"))
         return cls(
             manager=manager,
             catalog=catalog,
@@ -78,9 +90,11 @@ class DataSubsystem:
             ),
             # Archived data maps live next to the catalog DB
             # (data_catalog/catalog.db -> data_catalog/<source>/data_map.md).
-            base_dir=Path(data_config.catalog_path).parent,
+            base_dir=base_dir,
             sample_rows=data_config.survey_sample_rows,
             sources_store_path=store_path,
+            entity_resolver=EntityResolver(executor, entities_dir),
+            recipe_store=RecipeStore(recipes_dir),
         )
 
     def reload_sources(self, settings: Settings) -> None:

@@ -82,7 +82,7 @@ class TestResultRendering:
         assert len(result.data) <= 100 + 60
         assert "Omitted" in result.data
 
-    async def test_structured_results_keep_type_but_render_truncated(self):
+    async def test_structured_results_keep_type_but_render_slimmed(self):
         reg = ToolRegistry(max_result_chars=200)
         payload = {"rows": [{"id": i, "name": "n" * 20} for i in range(50)]}
         reg.register(_StubTool("struct", data=payload))
@@ -91,9 +91,36 @@ class TestResultRendering:
 
         text = reg.render_result(result)
         assert len(text) <= 200 + 60
-        assert "Omitted" in text
         assert text.startswith("{")  # JSON, never Python repr
+        import json as _json
+
+        parsed = _json.loads(text)
+        # P2-2: oversized dicts are slimmed field-by-field so JSON stays parseable.
+        assert len(parsed["rows"]) < 50
 
     def test_render_error_only_result(self):
         text = ToolRegistry().render_result(ToolResult.error("boom"))
         assert text == "boom"
+
+    def test_oversized_dict_is_slimmed_field_by_field_keeping_metadata(self):
+        reg = ToolRegistry(max_result_chars=800)
+        payload = {
+            "source": "shop",
+            "row_count": 42,
+            "run_id": "r-1",
+            "csv_path": "runs/r-1.csv",
+            "preview": " | ".join(f"row{i}" for i in range(2000)),
+            "summary": "s" * 1500,
+            "rows": [{"k": "v" * 50} for _ in range(100)],
+        }
+        result = ToolResult.ok(payload)
+        text = reg.render_result(result)
+        # Still valid JSON and keeps scalar metadata intact (no head+tail cutting).
+        import json as _json
+
+        parsed = _json.loads(text)
+        assert parsed["row_count"] == 42
+        assert parsed["run_id"] == "r-1"
+        assert parsed["csv_path"] == "runs/r-1.csv"
+        assert len(parsed["preview"]) < 2000
+        assert len(text) <= 800 + 60

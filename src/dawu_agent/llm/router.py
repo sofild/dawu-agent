@@ -133,3 +133,26 @@ class ModelRouter:
         client = LLMClientFactory.create(self.config, profile_name=profile_name)
         self._clients[profile_name] = client
         return client
+
+    def is_available(self, scenario: str) -> bool:
+        """Whether a scenario maps to a real, usable (keyed) profile.
+
+        P2-4: 场景路由只在对应 profile 实际配置了 api_key 时启用；
+        未配置时调用方必须保持原行为（不切换模型）。
+        """
+        try:
+            profile_name = self.scenario_map.get(scenario, scenario)
+            profile = self.config.get_profile(profile_name)
+        except (ValueError, KeyError):
+            return False
+        return bool(profile.api_key)
+
+    def get_client_for_scenario(self, scenario: str) -> ILLMClient | None:
+        """Get a client for a configured scenario, or None when unavailable."""
+        if not self.is_available(scenario):
+            return None
+        try:
+            profile_name = self.scenario_map.get(scenario, scenario)
+        except Exception:
+            profile_name = scenario
+        return self.get_client_for_profile(profile_name)

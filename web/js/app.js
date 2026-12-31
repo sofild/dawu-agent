@@ -5,6 +5,7 @@
 import {
   apiGet,
   clearSession,
+  confirmAnswer,
   downloadUrl,
   getAgentInfo,
   getDataOverview,
@@ -996,6 +997,13 @@ const transcript = new Transcript(els.chatThread, els.chatScroll, {
         ? "本会话内将不再询问该工具"
         : "已允许本次操作";
     toast(message, approved ? "success" : "info", 1800);
+  },
+  onConfirm: async (assistant) => {
+    const result = await confirmAnswer(state.activeSessionId, {
+      question: assistant?.userText || "",
+    });
+    refreshDataOverview({ silent: true });
+    return result;
   },
   onArtifactsChange: (artifacts) => {
     state.artifacts = artifacts;

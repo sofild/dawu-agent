@@ -33,10 +33,11 @@ QUERY = f"请{TRIGGER}订单总额"
 
 @dataclass
 class Step:
-    """One scripted LLM reply: optional tool call, optional text, finish reason."""
+    """One scripted LLM reply: optional tool call(s), optional text, finish reason."""
 
     text: str = ""
     tool: dict[str, Any] | None = None
+    tools: list[tuple[str, dict[str, Any]]] | None = None
     finish: str | None = "stop"
 
 
@@ -61,6 +62,11 @@ class ScriptedLLM:
             yield StreamChunk(
                 tool_call=ToolCall(id=f"call-{self.calls}", name=TOOL, arguments=step.tool)
             )
+        if step.tools:
+            for idx, (name, args) in enumerate(step.tools):
+                yield StreamChunk(
+                    tool_call=ToolCall(id=f"call-{self.calls}-{idx}", name=name, arguments=args)
+                )
         if step.text:
             yield StreamChunk(content=step.text)
         yield StreamChunk(finish_reason=step.finish)
@@ -174,6 +180,101 @@ class TestZeroToolGuard:
         assert error_types(events) == ["zero_tool_answer"]
 
 
+class TimedTool(FakeTool):
+    """READ_ONLY fake tool that sleeps and records execution order."""
+
+    def __init__(self, name: str, delay: float, log: list[str]) -> None:
+        super().__init__(succeed=True)
+        self._name = name
+        self._delay = delay
+        self._log = log
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def execute(self, arguments: dict[str, Any]) -> ToolResult:
+        import asyncio
+
+        self.calls += 1
+        self._log.append(f"start:{self._name}")
+        await asyncio.sleep(self._delay)
+        self._log.append(f"end:{self._name}")
+        return ToolResult.ok({"tool": self._name, "q": arguments.get("q", 0)})
+
+
+class TestParallelReadOnlyTools:
+    async def test_read_only_tools_run_in_parallel_and_keep_order(self):
+        import asyncio
+
+        agent, _ = make_agent([Step(tools=[("fa", {"q": 1}), ("fb", {"q": 2})],
+                                     finish="tool_calls"), Step("完成")])
+        log: list[str] = []
+        agent._tool_registry.register(TimedTool("fa", 0.12, log))
+        agent._tool_registry.register(TimedTool("fb", 0.12, log))
+        agent._tool_registry.register_triggers("fa", [TRIGGER])
+        agent._tool_registry.register_triggers("fb", [TRIGGER])
+
+        started = asyncio.get_event_loop().time()
+        events = await run(agent, QUERY)
+        elapsed = asyncio.get_event_loop().time() - started
+        # 2 x 0.12s serially = 0.24s; parallel should finish well under that.
+        assert elapsed < 0.22
+        results = [e for e in events if isinstance(e, ToolResultEvent)]
+        assert [r.tool_use_id for r in results] == ["call-1-0", "call-1-1"]
+        assert all(r.tool_ms > 0 for r in results)
+        assert final_text(events) == "完成"
+
+    async def test_ask_tool_runs_serially_between_parallel_reads(self):
+        agent, _ = make_agent([Step(tools=[("fa", {"q": 1}), ("ask", {"q": 2}),
+                                           ("fb", {"q": 3})],
+                                    finish="tool_calls"), Step("完成")])
+        log: list[str] = []
+        agent._tool_registry.register(TimedTool("fa", 0.05, log))
+        agent._tool_registry.register(TimedTool("fb", 0.05, log))
+        agent._tool_registry.register(TimedTool("ask", 0.05, log))
+        agent._tool_registry.register_triggers("fa", [TRIGGER])
+        agent._tool_registry.register_triggers("fb", [TRIGGER])
+        agent._tool_registry.register_triggers("ask", [TRIGGER])
+        agent._permission_manager.add_rule("ask", Action.ASK)
+        agent.set_permission_responder(None, timeout_seconds=5)
+        events: list[Any] = []
+        async for event in agent.run_stream(QUERY):
+            events.append(event)
+            if isinstance(event, PermissionRequestEvent):
+                assert agent.respond_permission(True, tool_use_id=event.tool_use_id)
+        results = [e for e in events if isinstance(e, ToolResultEvent)]
+        assert [r.tool_use_id for r in results] == ["call-1-0", "call-1-1", "call-1-2"]
+        assert final_text(events) == "完成"
+
+
+class TestObservabilityEvents:
+    async def test_turn_end_and_llm_call_carry_latency_and_token_fields(self):
+        agent, _ = make_agent([tool_step(), Step("完成")])
+        await run(agent, QUERY)
+        logged = agent._session_log.replay()
+        llm_calls = [e for e in logged if e["type"] == "llm_call"]
+        turn_ends = [e for e in logged if e["type"] == "turn_end"]
+        assert len(llm_calls) == 2
+        assert llm_calls[0]["duration_ms"] >= 0
+        assert llm_calls[0]["prompt_tokens"] > 0
+        assert llm_calls[0]["tool_calls"] == 1
+        assert len(turn_ends) == 2
+        assert turn_ends[0]["llm_ms"] >= 0
+        assert turn_ends[0]["tool_ms"] >= 0
+        assert turn_ends[0]["prompt_tokens"] > 0
+        assert "ttft_ms" in turn_ends[0] and "cached_tokens" in turn_ends[0]
+        assert "output_tokens" in turn_ends[0]
+
+    async def test_progress_event_after_tool_batch(self):
+        agent, _ = make_agent([tool_step(), tool_step(), Step("完成")])
+        agent._progress_every = 2
+        events = await run(agent, QUERY)
+        progress = [e for e in events if e.type == "progress"]
+        assert len(progress) == 1
+        assert progress[0].tool_count == 2
+
+
 class TestFailedToolsGuard:
     async def test_nudges_once_after_all_tools_failed(self):
         agent, llm = make_agent(
@@ -283,3 +384,50 @@ class TestPerMessageTurnLimit:
         second = [e async for e in agent.run_stream("继续", continue_session=True)]
         assert final_text(second) == "完成了"
         assert llm.calls == 2
+
+
+class TestScenarioRouting:
+    def _agent_with_empty_router(self):
+        agent, llm = make_agent([])
+        from dawu_agent.config.loader import LLMConfig, ModelProfile
+        from dawu_agent.llm.router import ModelRouter
+
+        cfg = LLMConfig(profiles={"fast": ModelProfile(api_key="", name="m", api_type="openai")})
+        agent._model_router = ModelRouter(
+            cfg, scenario_map={"fast": "fast"}
+        )
+        return agent, llm
+
+    def test_no_route_when_profile_has_no_api_key(self):
+        agent, llm = self._agent_with_empty_router()
+        from dawu_agent.llm.base import Message
+
+        agent._state.messages = [
+            Message(role="user", content="q"),
+            Message(role="tool", content="r", tool_call_id="c"),
+        ]
+        assert agent._client_for_turn() is llm
+
+    def test_no_route_when_last_message_is_not_tool(self):
+        agent, llm = self._agent_with_empty_router()
+        from dawu_agent.llm.base import Message
+
+        agent._state.messages = [Message(role="user", content="q")]
+        assert agent._client_for_turn() is llm
+
+    def test_routes_to_fast_when_profile_is_configured(self):
+        agent, llm = make_agent([])
+        from dawu_agent.config.loader import LLMConfig, ModelProfile
+        from dawu_agent.llm.base import Message
+        from dawu_agent.llm.router import ModelRouter
+
+        cfg = LLMConfig(profiles={"fast": ModelProfile(api_key="k", name="m", api_type="openai")})
+        router = ModelRouter(cfg, scenario_map={"fast": "fast"})
+        fast_client = object()
+        router._clients["fast"] = fast_client  # avoid constructing a real provider
+        agent._model_router = router
+        agent._state.messages = [
+            Message(role="user", content="q"),
+            Message(role="tool", content="r", tool_call_id="c"),
+        ]
+        assert agent._client_for_turn() is fast_client

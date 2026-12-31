@@ -182,6 +182,11 @@ export function respondPermission(sessionId, toolUseId, approved, alwaysAllow = 
   });
 }
 
+/** “确认正确”：把本轮成功查询沉淀为可信解法（语义指标 / 配方可后续复用）。 */
+export function confirmAnswer(sessionId, body = {}) {
+  return apiPost("/api/chat/confirm", { session_id: sessionId, ...body });
+}
+
 export function getAgentInfo() {
   return apiGet("/api/agent/info");
 }

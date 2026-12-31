@@ -747,6 +747,16 @@
   color: var(--text-secondary);
 }
 
+.answer-action-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.answer-action-btn.is-confirmed {
+  color: var(--success);
+  opacity: 1;
+}
+
 .assistant-blocks {
   display: flex;
   flex-direction: column;
